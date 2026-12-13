@@ -6,7 +6,7 @@
 window.AI_OFFICE_CONFIG = {
   // Google Cloud Console > OAuth 2.0 클라이언트 ID(웹 애플리케이션)
   // 승인된 JavaScript 원본에 이 대시보드 주소(https://<깃허브ID>.github.io)를 등록하세요.
-  GOOGLE_CLIENT_ID: "YOUR_GOOGLE_CLIENT_ID.apps.googleusercontent.com",
+  GOOGLE_CLIENT_ID: "152561539659-ku89iqfqiogsluva5e8s2hpg3e2b4baq.apps.googleusercontent.com",
 
   // Render에 배포한 릴레이 주소(끝에 / 없이)
   RELAY_BASE_URL: "https://YOUR-RELAY-SERVICE.onrender.com",
