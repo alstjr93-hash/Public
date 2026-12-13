@@ -104,7 +104,7 @@
     hidden: new Set(),
     gis: false,
     forceScroll: true,
-    busy: { order: false, room: false, orders: false, feed: false },
+    busy: { order: false, room: false, orders: false, feed: false, cancel: new Set() },
   };
 
   // ── 유틸 ───────────────────────────────────────────────────────────────
@@ -299,6 +299,7 @@
     state.orders = [];
     state.feed = [];
     state.hidden.clear();
+    state.busy.cancel.clear();
     sessionStorage.removeItem(KEYS.session);
     sessionStorage.removeItem(KEYS.orders);
     sessionStorage.removeItem(KEYS.hidden);
@@ -438,6 +439,7 @@
 
   // ── 비서실 지시 ────────────────────────────────────────────────────────
   function persistOrders() {
+    state.orders.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
     state.orders = state.orders.slice(0, 40);
     writeJSON(KEYS.orders, state.orders);
   }
@@ -448,12 +450,15 @@
     el.orderEmpty.hidden = items.length > 0;
     for (const item of items) {
       const speaker = item.source === 'pickle' ? SPEAKERS.pickle : SPEAKERS.muse;
+      const canceled = item.status === 'canceled';
       const done = item.status === 'done' && item.reply;
+      const statusClass = canceled ? ' canceled' : done ? ' done' : '';
+      const statusLabel = canceled ? '🚫 취소됨' : done ? '답변 완료' : '답변 대기';
       const top = h(
         'div',
         { class: 'order-top' },
         h('span', { class: `target-chip ${speaker.key}` }, speaker.label),
-        h('span', { class: `status-chip${done ? ' done' : ''}` }, done ? '답변 완료' : '답변 대기'),
+        h('span', { class: `status-chip${statusClass}` }, statusLabel),
         h('span', { class: 'order-time' }, fmtTime(item.created_at)),
       );
       const card = h('li', { class: 'order' }, top, h('p', { class: 'order-q' }, item.message || ''));
@@ -466,8 +471,17 @@
             h('p', {}, String(item.reply)),
           ),
         );
+      } else if (canceled) {
+        card.append(h('div', { class: 'order-foot' }, h('span', { class: 'waiting canceled' }, '답변을 기다리지 않아요')));
       } else {
-        card.append(h('div', { class: 'order-top' }, h('span', { class: 'waiting' }, `${speaker.label} 답변을 기다리는 중`)));
+        card.append(
+          h(
+            'div',
+            { class: 'order-foot' },
+            h('span', { class: 'waiting' }, `${speaker.label} 답변을 기다리는 중`),
+            cancelButton(item),
+          ),
+        );
       }
       el.orderList.append(card);
     }
@@ -477,26 +491,28 @@
     if (!state.session || state.busy.orders) return;
     state.busy.orders = true;
     try {
-      const data = await api('/api/muse-chat/replies?acked=false&limit=50');
-      const replies = (data.items || []).filter((item) => !item.meeting_id);
-      if (!replies.length) {
+      // 피드는 pending·done·canceled를 모두 내려주므로 취소 상태까지 한 번에 맞춘다.
+      const data = await api('/api/agent-chat/feed?limit=200');
+      const items = (data.items || []).filter((item) => !item.meeting_id);
+      if (!items.length) {
         renderOrders();
         return;
       }
       let changed = false;
-      for (const item of replies) {
+      for (const item of items) {
         const existing = state.orders.find((order) => order.id === item.id);
         if (!existing) {
           state.orders.push(item);
           changed = true;
-        } else if (existing.status !== 'done' || existing.reply !== item.reply) {
+        } else if (existing.status !== item.status || existing.reply !== item.reply || existing.acked !== item.acked) {
           Object.assign(existing, item);
           changed = true;
         }
       }
       if (changed) persistOrders();
       renderOrders(); // 화면에 먼저 띄우고
-      const ids = replies.map((item) => item.id);
+      const ids = items.filter((item) => item.status === 'done' && !item.acked).map((item) => item.id);
+      if (!ids.length) return;
       const acked = await api('/api/muse-chat/ack', { method: 'POST', body: { ids } }); // 바로 확인 처리
       const done = new Set(acked.acked || []);
       for (const order of state.orders) if (done.has(order.id)) order.acked = true;
@@ -540,7 +556,84 @@
     }
   }
 
-  // ── 에이전트 채팅방 ────────────────────────────────────────────────────
+  // ── 대기 취소 (비서실 지시 + 에이전트 채팅방) ─────────────────
+  function cancelButton(item) {
+    const meeting = Boolean(item.meeting_id);
+    const button = h(
+      'button',
+      {
+        class: 'cancel-btn',
+        type: 'button',
+        title: meeting ? '이 회의를 멈춥니다(남은 턴 취소)' : '대기 중인 메시지를 취소합니다',
+        'aria-label': meeting ? '이 회의 취소' : '이 메시지 취소',
+      },
+      '취소',
+    );
+    button.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      cancelPending(item, button);
+    });
+    return button;
+  }
+
+  function markCanceled(ids) {
+    const target = new Set(ids);
+    if (!target.size) return;
+    const stamp = new Date().toISOString();
+    for (const item of state.orders) {
+      if (target.has(item.id)) {
+        item.status = 'canceled';
+        item.turns_left = 0;
+        item.replied_at = item.replied_at || stamp;
+      }
+    }
+    for (const item of state.feed) {
+      if (target.has(item.id)) {
+        item.status = 'canceled';
+        item.turns_left = 0;
+        item.replied_at = item.replied_at || stamp;
+      }
+    }
+    persistOrders();
+    renderOrders();
+    if (state.feed.length) renderRoom();
+  }
+
+  async function cancelPending(item, button) {
+    if (!state.session || state.busy.cancel.has(item.id)) return;
+    state.busy.cancel.add(item.id);
+    if (button) setBusy(button, true);
+    try {
+      const body = { id: item.id };
+      if (item.meeting_id) body.meeting_id = item.meeting_id;
+      const data = await api('/api/muse-chat/cancel', { method: 'POST', body });
+      if (data.canceled) {
+        markCanceled(data.canceled_ids && data.canceled_ids.length ? data.canceled_ids : [item.id]);
+        toast(item.meeting_id ? '회의를 멈췄어요. 남은 턴은 진행되지 않아요.' : '대기 중인 메시지를 취소했어요');
+      } else {
+        toast(data.reason === 'not_pending' ? '이미 처리돼 취소할 항목이 없어요' : '취소할 항목이 없어요');
+      }
+      await refreshAfterCancel();
+    } catch (error) {
+      if (error.status === 404) {
+        toast('이미 서버에서 정리된 항목이에요. 목록을 새로 고칠게요.');
+        await refreshAfterCancel();
+      } else {
+        toastError(error);
+      }
+    } finally {
+      state.busy.cancel.delete(item.id);
+      if (button) setBusy(button, false);
+    }
+  }
+
+  async function refreshAfterCancel() {
+    if (state.tab === 'room') await syncRoom();
+    else await syncOrders();
+  }
+
+  // ── 에이전트 채팅방 ────────────────────────────────────────────────────────
   function persistHidden() {
     writeJSON(KEYS.hidden, Array.from(state.hidden));
   }
@@ -604,8 +697,12 @@
     if (item.meeting_id) {
       meta.append(h('span', { class: 'turn-chip' }, `회의 ${item.turn_index}/${item.max_turns}`));
     }
+    if (item.status === 'canceled') {
+      meta.append(h('span', { class: 'turn-chip canceled' }, '🚫 취소됨'));
+    }
     const time = isMe ? fmtTime(item.created_at) : fmtTime(item.replied_at || item.created_at);
     if (time) meta.append(h('time', { datetime: item.replied_at || item.created_at }, time));
+    if (item.status === 'pending') meta.append(cancelButton(item));
 
     const body = h(
       'div',
@@ -620,11 +717,20 @@
 
   function relayBadge(item) {
     const speaker = speakerOf(item.source);
-    const pending = item.status !== 'done';
-    const label = pending
-      ? `🤝 회의 ${item.turn_index}/${item.max_turns} · ${speaker.label}에게 전달 중`
-      : `🤝 회의 ${item.turn_index}/${item.max_turns} · ${speaker.label} 답변 도착`;
-    return h('div', { class: `relay-badge${pending ? '' : ' done'}` }, label);
+    const canceled = item.status === 'canceled';
+    const pending = item.status === 'pending';
+    const label = canceled
+      ? `🚫 회의 ${item.turn_index}/${item.max_turns} · 취소됨`
+      : pending
+        ? `🤝 회의 ${item.turn_index}/${item.max_turns} · ${speaker.label}에게 전달 중`
+        : `🤝 회의 ${item.turn_index}/${item.max_turns} · ${speaker.label} 답변 도착`;
+    const badge = h(
+      'div',
+      { class: `relay-badge${canceled ? ' canceled' : pending ? '' : ' done'}` },
+      label,
+    );
+    if (!pending) return badge;
+    return h('div', { class: 'relay-row' }, badge, cancelButton(item));
   }
 
   function updateRoomStatus() {
@@ -634,6 +740,12 @@
       const extra = pending.length > 1 ? ` 외 ${pending.length - 1}건` : '';
       el.roomStatus.textContent = `다음 답변을 기다려요 · ${labels.join(', ')}${extra}`;
       el.roomStatus.className = 'room-status waiting';
+    } else if (state.feed.some((item) => item.status === 'done')) {
+      el.roomStatus.textContent = '모든 답변이 도착했어요';
+      el.roomStatus.className = 'room-status done';
+    } else if (state.feed.some((item) => item.status === 'canceled')) {
+      el.roomStatus.textContent = '대기 중이던 메시지를 취소했어요';
+      el.roomStatus.className = 'room-status canceled';
     } else if (state.feed.length) {
       el.roomStatus.textContent = '모든 답변이 도착했어요';
       el.roomStatus.className = 'room-status done';
@@ -652,6 +764,7 @@
     const latestId = meetings[meetings.length - 1].meeting_id;
     const group = meetings.filter((item) => item.meeting_id === latestId);
     const pending = group.find((item) => item.status === 'pending');
+    const canceled = group.some((item) => item.status === 'canceled');
     const maxTurns = Number(group[0].max_turns || group.length);
     const currentTurn = pending ? Number(pending.turn_index) : Number(group[group.length - 1].turn_index || maxTurns);
     const totalTurns = Number(group[0].max_turns || currentTurn);
@@ -665,11 +778,13 @@
 
     const stateText = pending
       ? `${currentTurn}/${totalTurns}턴 · ${speakerOf(pending.source).label} 답변 대기`
-      : `${currentTurn}/${totalTurns}턴 · 회의 종료`;
+      : canceled
+        ? `${currentTurn}/${totalTurns}턴 · 취소되어 중단됨`
+        : `${currentTurn}/${totalTurns}턴 · 회의 종료`;
 
     el.meetingCard.replaceChildren(
       h('p', { class: 'meeting-topic' }, topic),
-      h('p', { class: 'meeting-state' }, stateText),
+      h('p', { class: `meeting-state${canceled && !pending ? ' canceled' : ''}` }, stateText),
       dots,
     );
   }
