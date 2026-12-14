@@ -19,6 +19,7 @@
     turns: 'aiOffice.turns',
     target: 'aiOffice.target',
     hidden: 'aiOffice.hidden',
+    gemini: 'aiOffice.geminiMeeting',
   };
 
   const ORDER_POLL_MS = 25000;
@@ -28,21 +29,26 @@
     pickle: { key: 'pickle', label: '피클 AI', short: '피' },
     web: { key: 'muse', label: '메타 뮤즈', short: '뮤' },
     'agent-room': { key: 'muse', label: '메타 뮤즈', short: '뮤' },
+    gemini: { key: 'gemini', label: '제미나이', short: '제' },
   };
 
   const TARGET_HINTS = {
-    web: '기획·카피·아이디어는 뮤즈, 실행·확인은 피클이 맡아요.',
+    web: '기획·카피·아이디어는 뮤즈, 실행·확인은 피클, 조사·검증은 제미나이가 맡아요.',
     pickle: '브라우저·메일·실행은 피클이 맡아요. 결과를 직접 확인해 옵니다.',
-    both: '같은 질문을 뮤즈와 피클에게 함께 보내요. 답변은 각자 따로 와요.',
+    gemini: '트렌드·자료 조사와 근거 검증은 제미나이가 맡아요. 서버가 바로 불러 답해요.',
+    all: '같은 질문을 뮤즈·피클·제미나이 셋에게 함께 보내요. 답변은 각자 따로 와요.',
   };
 
   const TARGET_LABELS = {
     web: '메타 뮤즈',
     pickle: '피클 AI',
-    both: '뮤즈와 피클',
+    gemini: '제미나이',
+    all: '세 AI 전체',
   };
 
-  const TARGETS = ['web', 'pickle', 'both'];
+  const TARGETS = ['web', 'pickle', 'gemini', 'all'];
+  // 옛 화면이 저장해 둔 'both'는 'all'(전체)로 읽는다.
+  const normalizeTarget = (value) => (value === 'both' ? 'all' : value);
 
   const timeFmt = new Intl.DateTimeFormat('ko-KR', {
     hour: '2-digit',
@@ -96,6 +102,7 @@
       roomUndo: $('room-undo'),
       modeSingle: $('mode-single'),
       modeMeeting: $('mode-meeting'),
+      meetingGemini: $('meeting-gemini'),
       turnPills: $('turn-pills'),
       pills: Array.from(document.querySelectorAll('.pill')),
       meetingCard: $('meeting-card'),
@@ -110,6 +117,7 @@
     target: 'web',
     mode: 'single',
     turns: 4,
+    geminiInMeeting: true,
     orders: [],
     feed: [],
     hidden: new Set(),
@@ -553,8 +561,8 @@
         body: {
           message,
           target: state.target,
-          // 구버전 릴레이 호환: target을 모르면 source만 보고 뮤즈/피클을 고른다.
-          source: state.target === 'pickle' ? 'pickle' : 'web',
+          // 구버전 릴레이 호환: target을 모르면 source만 보고 뮤즈/피클/제미나이를 고른다.
+          source: ['pickle', 'gemini'].includes(state.target) ? state.target : 'web',
           meeting_turns: 1,
         },
       });
@@ -567,11 +575,25 @@
       el.orderInput.value = '';
       el.orderInput.focus();
       toast(`${TARGET_LABELS[state.target] || TARGET_LABELS.web}에게 전달했어요`);
+      refreshSoon();
     } catch (error) {
       toastError(error);
     } finally {
       state.busy.order = false;
       setBusy(el.orderSend, false);
+    }
+  }
+
+  // 제미나이는 서버가 바로 불러 몇 초 안에 답한다. 25초 폴링을 기다리지 않고 한두 번 더 확인한다.
+  function refreshSoon(delays = [2500, 7000, 15000]) {
+    for (const delay of delays) {
+      clearTimeout(refreshSoon._timers?.[delay]);
+      const timer = setTimeout(() => {
+        if (!state.session) return;
+        if (state.tab === 'room') syncRoom();
+        else syncOrders();
+      }, delay);
+      refreshSoon._timers = { ...(refreshSoon._timers || {}), [delay]: timer };
     }
   }
 
@@ -834,6 +856,9 @@
     const currentTurn = pending ? Number(pending.turn_index) : Number(group[group.length - 1].turn_index || maxTurns);
     const totalTurns = Number(group[0].max_turns || currentTurn);
     const topic = group[0].topic || stripMeetingHeader(group[0].message);
+    const roster = Array.isArray(group[0].participants) && group[0].participants.length
+      ? group[0].participants.map((source) => speakerOf(source).label).join(' → ')
+      : '';
 
     const dots = h('div', { class: 'dots', 'aria-hidden': 'true' });
     for (let turn = 1; turn <= totalTurns; turn += 1) {
@@ -850,6 +875,7 @@
     el.meetingCard.replaceChildren(
       h('p', { class: 'meeting-topic' }, topic),
       h('p', { class: `meeting-state${canceled && !pending ? ' canceled' : ''}` }, stateText),
+      roster ? h('p', { class: 'meeting-roster' }, roster) : null,
       dots,
     );
   }
@@ -892,13 +918,19 @@
       return;
     }
     const meeting = state.mode === 'meeting';
+    const threeAi = meeting && state.geminiInMeeting;
     const body = {
       message,
       meeting_turns: meeting ? state.turns : 1,
       // 회의는 서버 규칙대로 뮤즈가 시작하고, 1회 질문은 고른 대상에게 보낸다.
-      source: meeting ? 'agent-room' : state.target === 'pickle' ? 'pickle' : 'web',
+      source: meeting ? 'agent-room' : ['pickle', 'gemini'].includes(state.target) ? state.target : 'web',
     };
-    if (!meeting) body.target = state.target;
+    if (meeting) {
+      // 제미나이는 기본 포함. 끄면 예전처럼 뮤즈↔피클 2자 회의로 보낸다.
+      if (threeAi) body.participants = ['muse', 'pickle', 'gemini'];
+    } else {
+      body.target = state.target;
+    }
 
     state.busy.room = true;
     setBusy(el.roomSend, true);
@@ -913,12 +945,15 @@
       renderRoom();
       toast(
         meeting
-          ? `${state.turns}턴 회의를 시작했어요`
-          : state.target === 'both'
-            ? '뮤즈와 피클에게 함께 보냈어요'
+          ? threeAi
+            ? `${state.turns}턴 회의를 시작했어요 · 뮤즈 → 피클 → 제미나이`
+            : `${state.turns}턴 회의를 시작했어요`
+          : state.target === 'all'
+            ? '뮤즈·피클·제미나이에게 함께 보냈어요'
             : `${TARGET_LABELS[state.target] || TARGET_LABELS.web}에게 전달했어요`,
       );
       await syncRoom();
+      refreshSoon();
       el.roomInput.focus();
     } catch (error) {
       toastError(error);
@@ -948,15 +983,31 @@
   // ── 모드 / 턴 수 ───────────────────────────────────────────────────────
   function updateRoomHint() {
     if (state.mode === 'meeting') {
-      el.roomHint.textContent = `${state.turns}턴 · 약 ${Math.round(state.turns * 2.5)}분 걸려요. 뮤즈와 피클이 번갈아 답해요.`;
+      const roster = state.geminiInMeeting ? '뮤즈 → 피클 → 제미나이' : '뮤즈 ↔ 피클';
+      el.roomHint.textContent = `${state.turns}턴 · 약 ${Math.round(state.turns * 2.5)}분 걸려요. ${roster} 순서로 답해요.`;
       return;
     }
     el.roomHint.textContent =
-      state.target === 'both'
-        ? '뮤즈와 피클에게 같은 질문을 함께 보내요. 보통 1분 안에 각각 답해요.'
-        : state.target === 'pickle'
-          ? '피클이 직접 실행해 확인한 뒤 답해요.'
-          : '답변은 보통 1분 안에 도착해요.';
+      state.target === 'all'
+        ? '뮤즈·피클·제미나이에게 같은 질문을 함께 보내요. 제미나이 답은 몇 초 만에 먼저 와요.'
+        : state.target === 'gemini'
+          ? '제미나이가 조사·검증한 답을 서버에서 바로 불러옵니다.'
+          : state.target === 'pickle'
+            ? '피클이 직접 실행해 확인한 뒤 답해요.'
+            : '답변은 보통 1분 안에 도착해요.';
+  }
+
+  function setMeetingGemini(on) {
+    state.geminiInMeeting = Boolean(on);
+    if (el.meetingGemini) {
+      el.meetingGemini.classList.toggle('active', state.geminiInMeeting);
+      el.meetingGemini.setAttribute('aria-pressed', String(state.geminiInMeeting));
+      el.meetingGemini.title = state.geminiInMeeting
+        ? '자동 회의에 제미나이를 넣어 3 AI가 번갈아 발언합니다'
+        : '뮤즈와 피클 2자 회의로 진행합니다';
+    }
+    sessionStorage.setItem(KEYS.gemini, state.geminiInMeeting ? '1' : '0');
+    updateRoomHint();
   }
 
   function setMode(mode) {
@@ -967,6 +1018,7 @@
     el.modeSingle.setAttribute('aria-pressed', String(!meeting));
     el.modeMeeting.setAttribute('aria-pressed', String(meeting));
     el.turnPills.hidden = !meeting;
+    if (el.meetingGemini) el.meetingGemini.hidden = !meeting;
     if (el.roomTargetRow) el.roomTargetRow.hidden = meeting;
     el.roomInput.placeholder = meeting
       ? '회의 주제를 입력하세요 (예: 12월 콘텐츠 캘린더 기획)'
@@ -989,7 +1041,7 @@
   }
 
   function setTarget(target) {
-    state.target = TARGETS.includes(target) ? target : 'web';
+    state.target = TARGETS.includes(normalizeTarget(target)) ? normalizeTarget(target) : 'web';
     for (const segment of el.segments) {
       const active = segment.dataset.target === state.target;
       segment.classList.toggle('active', active);
@@ -1053,6 +1105,9 @@
 
     el.modeSingle.addEventListener('click', () => setMode('single'));
     el.modeMeeting.addEventListener('click', () => setMode('meeting'));
+    if (el.meetingGemini) {
+      el.meetingGemini.addEventListener('click', () => setMeetingGemini(!state.geminiInMeeting));
+    }
     for (const pill of el.pills) {
       pill.addEventListener('click', () => setTurns(Number(pill.dataset.turns)));
     }
@@ -1081,7 +1136,10 @@
     const turns = Number(sessionStorage.getItem(KEYS.turns));
     state.turns = [4, 6, 8].includes(turns) ? turns : 4;
     const target = sessionStorage.getItem(KEYS.target);
-    state.target = TARGETS.includes(target) ? target : 'web';
+    const normalizedTarget = normalizeTarget(target);
+    state.target = TARGETS.includes(normalizedTarget) ? normalizedTarget : 'web';
+    const geminiPref = sessionStorage.getItem(KEYS.gemini);
+    state.geminiInMeeting = geminiPref === null ? true : geminiPref === '1';
     const orders = readJSON(KEYS.orders, []);
     state.orders = Array.isArray(orders) ? orders.filter((item) => item && item.id) : [];
     const hidden = readJSON(KEYS.hidden, []);
@@ -1095,6 +1153,7 @@
     setMode(state.mode);
     setTurns(state.turns);
     setTarget(state.target);
+    setMeetingGemini(state.geminiInMeeting);
     renderOrders();
     updateUndo();
 
