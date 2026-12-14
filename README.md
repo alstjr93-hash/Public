@@ -14,3 +14,9 @@
 3. 배포된 대시보드 주소: `https://alstjr93-hash.github.io/Public/`
 4. Render 배포 주소 및 Google Client ID가 확정되면 `config.js`를 수정해 반영합니다.
 5. 제미나이를 실제로 쓰려면 Render 환경변수에 `GEMINI_API_KEY`를 넣습니다(대시보드 쪽 설정은 없음).
+
+## 로그인 유지 · 홈 화면 앱(PWA)
+- 세션 토큰은 `localStorage`에 보관합니다. 사파리나 홈 화면 앱을 완전히 닫았다 열어도 구글 로그인을 다시 하지 않습니다(서버 토큰 유효기간 30일).
+- 만료가 일주일 안으로 남으면 앱이 켜질 때 `POST /api/auth/refresh`로 조용히 30일을 연장합니다.
+- `manifest.webmanifest` + `icons/` + `sw.js`로 홈 화면에 추가(PWA)했을 때 독립 창·아이콘으로 열립니다. `sw.js`는 캐시를 하지 않고 웹 푸시(iOS 16.4+) 수신 자리만 열어 둡니다.
+- 로그아웃 버튼을 누르면 `localStorage`·`sessionStorage` 양쪽의 세션을 지웁니다.

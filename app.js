@@ -1,6 +1,6 @@
 /* ==========================================================================
    AI 비서실 대시보드
-   - Google 로그인 게이트(GIS) · 세션 토큰은 sessionStorage에만
+   - Google 로그인 게이트(GIS) · 세션 토큰은 localStorage에 영구 보관(창을 닫아도 유지)
    - 비서실 지시: 25초 폴링, 화면에 띄우면 즉시 ack
    - 에이전트 채팅방: 28초 피드 동기화, 3인 말풍선, 정리·되돌리기는 화면 상태만
    ========================================================================== */
@@ -24,6 +24,8 @@
 
   const ORDER_POLL_MS = 25000;
   const FEED_POLL_MS = 28000;
+  // 세션 만료가 이만큼 남으면 서버에 조용히 연장을 요청한다(30일 슬라이딩).
+  const SESSION_REFRESH_MS = 7 * 24 * 60 * 60 * 1000;
 
   const SPEAKERS = {
     pickle: { key: 'pickle', label: '피클 AI', short: '피' },
@@ -193,6 +195,47 @@
     }
   }
 
+  // ── 세션 저장소 ────────────────────────────────────────────────────────
+  // 세션 토큰만 localStorage에 둔다. 사파리·홈 화면 웹앱(PWA)을 완전히 닫았다
+  // 열어도 남아 있어서 구글 로그인을 다시 하지 않는다(서버 토큰 유효기간 30일).
+  // localStorage를 막아 둔 브라우저(시크릿 모드 등)에서는 예전처럼 탭 수명으로 동작한다.
+  let sessionStoreCache = null;
+
+  function sessionStore() {
+    if (sessionStoreCache) return sessionStoreCache;
+    try {
+      const probe = `${KEYS.session}.probe`;
+      localStorage.setItem(probe, '1');
+      localStorage.removeItem(probe);
+      sessionStoreCache = localStorage;
+    } catch {
+      sessionStoreCache = sessionStorage;
+    }
+    return sessionStoreCache;
+  }
+
+  function parseSession(store) {
+    try {
+      const saved = JSON.parse(store.getItem(KEYS.session) || 'null');
+      return saved && saved.token ? saved : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function removeSession() {
+    try {
+      localStorage.removeItem(KEYS.session);
+    } catch {
+      /* 무시 */
+    }
+    try {
+      sessionStorage.removeItem(KEYS.session);
+    } catch {
+      /* 무시 */
+    }
+  }
+
   function toast(message, kind = '') {
     el.toast.textContent = message;
     el.toast.className = `toast show ${kind}`.trim();
@@ -300,18 +343,67 @@
 
   // ── 세션 ───────────────────────────────────────────────────────────────
   function loadSession() {
-    const saved = readJSON(KEYS.session, null);
-    if (!saved || !saved.token) return null;
+    let saved = parseSession(sessionStore());
+    let fromLegacy = false;
+    if (!saved) {
+      // 예전 버전(sessionStorage 전용)이 남긴 세션도 한 번은 살린다.
+      saved = parseSession(sessionStorage);
+      fromLegacy = Boolean(saved);
+    }
+    if (!saved) return null;
     if (!saved.exp || saved.exp <= Date.now() + 5000) {
-      sessionStorage.removeItem(KEYS.session);
+      removeSession();
       return null;
     }
+    // sessionStorage에만 있던 세션이면 localStorage로 옮겨 다음에도 유지한다.
+    if (fromLegacy) saveSession(saved);
     return saved;
   }
 
   function saveSession(session) {
     state.session = session;
-    writeJSON(KEYS.session, session);
+    const raw = JSON.stringify(session);
+    const store = sessionStore();
+    try {
+      store.setItem(KEYS.session, raw);
+      if (store !== sessionStorage) {
+        try {
+          sessionStorage.removeItem(KEYS.session);
+        } catch {
+          /* 무시 */
+        }
+      }
+      return;
+    } catch {
+      /* localStorage가 가득 찼으면 탭 수명 저장으로 대체 */
+    }
+    try {
+      sessionStorage.setItem(KEYS.session, raw);
+    } catch {
+      /* 저장 공간이 막혀도 화면 동작은 계속 */
+    }
+  }
+
+  // 만료가 가까우면 서버에 같은 계정으로 토큰을 다시 발급받는다.
+  // 30일 안에 한 번이라도 앱을 열면 로그인 화면을 다시 보지 않는다.
+  async function refreshSessionIfNeeded() {
+    const session = state.session;
+    if (!session?.token || !session.exp) return;
+    if (session.exp - Date.now() > SESSION_REFRESH_MS) return;
+    try {
+      const data = await api('/api/auth/refresh', { method: 'POST' });
+      if (!data?.token) return;
+      saveSession({
+        token: data.token,
+        email: data.email || session.email,
+        name: data.name || session.name || '',
+        exp: Date.now() + Number(data.expires_in || 0) * 1000,
+      });
+      el.userChip.textContent = state.session.email || '';
+      el.userChip.title = state.session.email || '';
+    } catch {
+      /* 갱신에 실패해도 기존 세션으로 계속 쓴다(조용히 넘어간다). */
+    }
   }
 
   function logout(message = '') {
@@ -320,7 +412,7 @@
     state.feed = [];
     state.hidden.clear();
     state.busy.cancel.clear();
-    sessionStorage.removeItem(KEYS.session);
+    removeSession();
     sessionStorage.removeItem(KEYS.orders);
     sessionStorage.removeItem(KEYS.hidden);
     if (window.google?.accounts?.id) {
@@ -433,6 +525,8 @@
     el.userChip.title = state.session?.email || '';
     setTab(state.tab, { refresh: true });
     startPolling();
+    // 만료가 가까운 세션이면 뒤에서 조용히 연장한다(화면을 막지 않는다).
+    void refreshSessionIfNeeded();
   }
 
   function setTab(name, { refresh = false } = {}) {
@@ -1128,6 +1222,17 @@
   }
 
   // ── 부트 ───────────────────────────────────────────────────────────────
+  // 서비스 워커: 홈 화면 웹앱(PWA) 설치 조건을 채우고, 웹 푸시를 받을 자리를 열어 둔다.
+  // 캐시는 하지 않으므로 화면은 늘 서버의 최신 파일을 쓴다.
+  function registerServiceWorker() {
+    if (!('serviceWorker' in navigator)) return;
+    const secure = location.protocol === 'https:' || /^(localhost|127\.0\.0\.1)$/.test(location.hostname);
+    if (!secure) return;
+    navigator.serviceWorker.register('sw.js').catch(() => {
+      /* 등록에 실패해도 대시보드는 그대로 동작한다. */
+    });
+  }
+
   function restorePrefs() {
     const tab = sessionStorage.getItem(KEYS.tab);
     state.tab = tab === 'room' ? 'room' : 'orders';
@@ -1150,6 +1255,7 @@
     cacheElements();
     bindEvents();
     restorePrefs();
+    registerServiceWorker();
     setMode(state.mode);
     setTurns(state.turns);
     setTarget(state.target);
