@@ -1455,9 +1455,24 @@
     return Boolean(state.push.supported && state.push.permission === 'granted' && state.push.subscribed);
   }
 
+  // 패널을 헤더의 알림 버튼 바로 아래에 붙인다. 노치·상태바·주소창 높이가 기기마다 달라도
+  // 패널이 화면 밖으로 밀리거나 버튼을 가리지 않게 실제 위치를 재서 놓는다.
+  function placePushPanel() {
+    if (!el.pushPanel || !el.pushToggle) return;
+    const toggleRect = el.pushToggle.getBoundingClientRect();
+    const header = document.querySelector('.app-header');
+    const headerRect = header ? header.getBoundingClientRect() : null;
+    // 버튼과 헤더 중 더 아래쪽 끝에 붙여 헤더 글자를 가리지 않게 한다.
+    const anchorBottom = Math.max(toggleRect.bottom, headerRect ? headerRect.bottom : 0);
+    const viewport = window.innerHeight || 0;
+    const top = Math.max(8, Math.min(anchorBottom + 8, Math.max(8, viewport - 132)));
+    el.pushPanel.style.top = `${Math.round(top)}px`;
+  }
+
   function openPushPanel() {
     if (!el.pushPanel) return;
     updatePushUI();
+    placePushPanel();
     el.pushPanel.hidden = false;
     pushPanelOpenedAt = Date.now();
     el.pushToggle.setAttribute('aria-expanded', 'true');
@@ -1570,6 +1585,10 @@
     });
     document.addEventListener('keydown', (event) => {
       if (event.key === 'Escape') closePushPanel();
+    });
+    // 화면을 돌리거나 키보드가 올라와 높이가 바뀌면 열려 있는 패널 위치를 다시 잡는다.
+    window.addEventListener('resize', () => {
+      if (el.pushPanel && !el.pushPanel.hidden) placePushPanel();
     });
 
     for (const textarea of [el.roomInput, el.orderInput]) {
