@@ -644,11 +644,6 @@ code {
   background: var(--gemini-dot);
 }
 
-/* 전체(3 AI): 뮤즈·피클·제미나이 3색 */
-.dot.all {
-  background: linear-gradient(135deg, #b7a3ff 0 33%, #4fcb92 33% 66%, var(--gemini-dot) 66% 100%);
-}
-
 textarea {
   width: 100%;
   border: 1px solid var(--line-strong);
@@ -1335,41 +1330,6 @@ textarea:focus {
   color: var(--muse-ink);
 }
 
-.rtarget[data-target="gemini"].active {
-  background: var(--gemini);
-  color: var(--gemini-ink);
-}
-
-.rtarget[data-target="all"].active {
-  background: linear-gradient(120deg, var(--muse) 0 33%, var(--pickle) 33% 66%, var(--gemini) 66% 100%);
-  color: var(--ink);
-}
-
-/* 자동 회의에 제미나이 포함 토글 */
-.assist-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  border: 1px solid var(--line);
-  background: var(--surface-2);
-  border-radius: 999px;
-  padding: 5px 11px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--muted);
-  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
-}
-
-.assist-toggle.active {
-  background: var(--gemini);
-  color: var(--gemini-ink);
-  border-color: var(--gemini-line);
-}
-
-.assist-toggle[hidden] {
-  display: none;
-}
-
 .pills {
   display: inline-flex;
   gap: 4px;
@@ -1715,11 +1675,6 @@ textarea:focus {
   .rtarget {
     padding: 6px 8px;
     font-size: 12px;
-  }
-
-  .assist-toggle {
-    padding: 5px 9px;
-    font-size: 11.5px;
   }
 
   .composer-foot .hint {

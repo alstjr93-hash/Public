@@ -1,7 +1,7 @@
 {
-  "name": "AI 비서실 · 피클 + 메타 뮤즈 + 제미나이",
+  "name": "AI 비서실 · 피클 × 메타 뮤즈",
   "short_name": "AI 비서실",
-  "description": "피클 AI · 메타 뮤즈 · 제미나이가 한 방에서 말하는 AI 비서실.",
+  "description": "피클 AI · 메타 뮤즈가 한 방에서 말하는 AI 비서실.",
   "lang": "ko",
   "dir": "ltr",
   "start_url": "./",
