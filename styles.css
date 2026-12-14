@@ -1773,3 +1773,135 @@ textarea:focus {
     max-width: 86%;
   }
 }
+
+/* ── 알림(웹 푸시) ───────────────────────────────────────────────────── */
+.push-toggle {
+  gap: 5px;
+  color: var(--muted);
+}
+
+.push-toggle .push-icon {
+  font-size: 13px;
+  line-height: 1;
+}
+
+/* 알림이 켜져 있으면 노란 점을 붙여 한눈에 보이게 한다. */
+.push-toggle.on {
+  color: var(--ink);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.push-toggle.on .push-icon {
+  filter: none;
+}
+
+.push-toggle.on::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 18%, transparent);
+}
+
+.push-panel {
+  position: fixed;
+  top: calc(env(safe-area-inset-top, 0px) + 62px);
+  right: max(12px, calc((100vw - 1120px) / 2 + 18px));
+  z-index: 60;
+  width: min(320px, calc(100vw - 24px));
+  padding: 16px 16px 14px;
+  border-radius: 16px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  box-shadow: var(--shadow-2);
+  animation: push-pop 0.14s ease-out;
+}
+
+@keyframes push-pop {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.push-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.push-panel-head h2 {
+  font-size: 14px;
+  letter-spacing: -0.01em;
+}
+
+.push-close {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+  padding: 4px 6px;
+  border-radius: 8px;
+}
+
+.push-close:hover {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
+.push-state {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.45;
+}
+
+.push-hint {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.5;
+  word-break: keep-all;
+}
+
+.push-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.push-actions:empty {
+  display: none;
+}
+
+@media (max-width: 560px) {
+  /* 좁은 화면에서는 아이콘만 남겨 헤더가 넘치지 않게 한다(상태는 노란 점·패널로 보인다). */
+  .push-toggle .push-label {
+    display: none;
+  }
+
+  .push-toggle {
+    padding: 7px 9px;
+  }
+
+  .push-panel {
+    top: calc(env(safe-area-inset-top, 0px) + 56px);
+    right: 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .push-panel {
+    animation: none;
+  }
+}

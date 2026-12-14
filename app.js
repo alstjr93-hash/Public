@@ -84,6 +84,16 @@
       panelRoom: $('panel-room'),
       userChip: $('user-chip'),
       logout: $('logout-button'),
+      pushToggle: $('push-toggle'),
+      pushIcon: $('push-icon'),
+      pushLabel: $('push-label'),
+      pushPanel: $('push-panel'),
+      pushClose: $('push-close'),
+      pushStateText: $('push-state'),
+      pushHint: $('push-hint'),
+      pushEnable: $('push-enable'),
+      pushTest: $('push-test'),
+      pushDisable: $('push-disable'),
       orderForm: $('order-form'),
       orderInput: $('order-input'),
       orderSend: $('order-send'),
@@ -125,6 +135,7 @@
     hidden: new Set(),
     gis: false,
     forceScroll: true,
+    push: { supported: true, reason: '', permission: 'default', subscribed: false, endpoint: '', busy: false },
     busy: { order: false, room: false, orders: false, feed: false, cancel: new Set() },
   };
 
@@ -527,6 +538,8 @@
     startPolling();
     // 만료가 가까운 세션이면 뒤에서 조용히 연장한다(화면을 막지 않는다).
     void refreshSessionIfNeeded();
+    // 알림 상태(권한·구독)를 맞추고, 서버가 잊은 구독은 조용히 다시 등록한다.
+    void syncPush();
   }
 
   function setTab(name, { refresh = false } = {}) {
@@ -1151,6 +1164,305 @@
     sessionStorage.setItem(KEYS.target, state.target);
   }
 
+  // ── 알림(웹 푸시) ──────────────────────────────────────
+  // 아이폰은 16.4+ 사파리에서 '홈 화면에 추가'한 앱으로 열었을 때만 웹 푸시를 받는다.
+  // 서버(Render 무료)는 재시작하면 /tmp가 비어 구독을 잊으므로, 앱을 열 때마다
+  // (권한이 이미 허용된 경우) 구독을 조용히 다시 등록해 스스로 복구한다.
+  function pushSupport() {
+    const secure = location.protocol === 'https:' || /^(localhost|127\.0\.0\.1)$/.test(location.hostname);
+    const hasApi = 'serviceWorker' in navigator && 'PushManager' in window && typeof Notification !== 'undefined';
+    const ios = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    const standalone =
+      window.navigator.standalone === true ||
+      (typeof window.matchMedia === 'function' && window.matchMedia('(display-mode: standalone)').matches);
+    if (!secure) return { ok: false, reason: 'https로 열었을 때만 알림을 켤 수 있어요.' };
+    if (ios && !standalone) {
+      return {
+        ok: false,
+        reason: '아이폰은 홈 화면에 추가한 앱으로 열어야 알림을 켤 수 있어요. 사파리에서 공유 → 홈 화면에 추가 후, 그 아이콘으로 열어 주세요.',
+      };
+    }
+    if (!hasApi) {
+      return { ok: false, reason: '이 브라우저는 알림을 지원하지 않아요. iOS 16.4 이상 사파리의 홈 화면 앱에서 켜 주세요.' };
+    }
+    return { ok: true, reason: '' };
+  }
+
+  function urlBase64ToUint8Array(value) {
+    const padding = '='.repeat((4 - (value.length % 4)) % 4);
+    const base64 = (value + padding).replace(/-/g, '+').replace(/_/g, '/');
+    const raw = atob(base64);
+    const bytes = new Uint8Array(raw.length);
+    for (let index = 0; index < raw.length; index += 1) bytes[index] = raw.charCodeAt(index);
+    return bytes;
+  }
+
+  function sameKey(a, b) {
+    if (!a || !b || a.length !== b.length) return false;
+    for (let index = 0; index < a.length; index += 1) if (a[index] !== b[index]) return false;
+    return true;
+  }
+
+  function swReady(timeoutMs = 8000) {
+    return Promise.race([
+      navigator.serviceWorker.ready,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('service worker 준비 시간 초과')), timeoutMs)),
+    ]);
+  }
+
+  async function pushRegistration() {
+    if (!('serviceWorker' in navigator)) throw new Error('serviceWorker를 쓸 수 없어요');
+    const existing = await navigator.serviceWorker.getRegistration();
+    if (!existing) await navigator.serviceWorker.register('sw.js');
+    return swReady();
+  }
+
+  async function currentSubscription() {
+    try {
+      const registration = await swReady(3500);
+      return await registration.pushManager.getSubscription();
+    } catch {
+      return null;
+    }
+  }
+
+  async function savePushSubscription(subscription) {
+    const json = subscription && typeof subscription.toJSON === 'function' ? subscription.toJSON() : {};
+    const endpoint = json.endpoint || (subscription && subscription.endpoint) || '';
+    const keys = json.keys || {};
+    const data = await api('/api/push/subscribe', {
+      method: 'POST',
+      body: {
+        endpoint,
+        keys: { p256dh: keys.p256dh || '', auth: keys.auth || '' },
+        expiration_time: json.expirationTime == null ? null : json.expirationTime,
+        user_agent: (navigator.userAgent || '').slice(0, 300),
+      },
+    });
+    state.push.subscribed = true;
+    state.push.endpoint = endpoint;
+    return data;
+  }
+
+  function handlePushError(error) {
+    const name = error && error.name;
+    if (name === 'NotAllowedError') {
+      toast('알림 권한이 허용되지 않았어요. 아이폰 설정 > 알림 > AI 비서실에서 허용해 주세요.', 'error');
+    } else if (name === 'AbortError') {
+      toast('알림 등록이 중단됐어요. 잠시 뒤 다시 시도해 주세요.', 'error');
+    } else if (name === 'InvalidStateError') {
+      toast('알림이 이미 등록돼 있어요. 알림을 껐다 다시 켜 주세요.', 'error');
+    } else if (error && error.kind) {
+      toastError(error);
+    } else {
+      toast('알림을 켜지 못했어요. 앱을 완전히 닫았다 다시 열어 시도해 주세요.', 'error');
+    }
+    console.warn('[push] 실패', error);
+  }
+
+  async function enablePush() {
+    const support = pushSupport();
+    if (!support.ok) {
+      toast(support.reason, 'error');
+      updatePushUI();
+      return;
+    }
+    if (state.push.busy) return;
+    state.push.busy = true;
+    updatePushUI();
+    try {
+      // 권한 요청은 탭 처리 흐름에서 기다리지 않고 바로 보낸다(iOS는 await 뒤에 요청하면 거절될 수 있다).
+      const permission = await Notification.requestPermission();
+      state.push.permission = permission;
+      if (permission !== 'granted') {
+        toast(
+          permission === 'denied'
+            ? '알림이 꺼져 있어요. 아이폰 설정 > 알림 > AI 비서실에서 허용해 주세요.'
+            : '알림을 받으려면 권한을 허용해 주세요.',
+          'error',
+        );
+        return;
+      }
+      const keyData = await api('/api/push/vapid-public-key', { auth: false });
+      if (!keyData.configured || !keyData.public_key) {
+        toast('서버에 알림 키가 아직 준비되지 않았어요. 잠시 뒤 다시 시도해 주세요.', 'error');
+        return;
+      }
+      const registration = await pushRegistration();
+      const applicationServerKey = urlBase64ToUint8Array(keyData.public_key);
+      let subscription = await registration.pushManager.getSubscription();
+      if (subscription) {
+        // 서버 키가 바뀌었으면 기존 구독을 버리고 새로 만든다.
+        const existingKey = subscription.options && subscription.options.applicationServerKey;
+        if (existingKey && !sameKey(new Uint8Array(existingKey), applicationServerKey)) {
+          await subscription.unsubscribe().catch(() => {});
+          subscription = null;
+        }
+      }
+      if (!subscription) {
+        subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey });
+      }
+      await savePushSubscription(subscription);
+      toast('알림을 켰어요. 테스트 알림을 보내 볼게요');
+      updatePushUI();
+      await sendTestPush({ quiet: true });
+    } catch (error) {
+      handlePushError(error);
+    } finally {
+      state.push.busy = false;
+      updatePushUI();
+    }
+  }
+
+  async function disablePush() {
+    if (state.push.busy) return;
+    state.push.busy = true;
+    updatePushUI();
+    try {
+      const subscription = await currentSubscription();
+      if (subscription) {
+        const endpoint = subscription.endpoint;
+        await subscription.unsubscribe().catch(() => {});
+        if (state.session) {
+          await api('/api/push/unsubscribe', { method: 'POST', body: { endpoint } }).catch(() => {});
+        }
+      }
+      state.push.subscribed = false;
+      state.push.endpoint = '';
+      toast('알림을 껐어요. 언제든 다시 켤 수 있어요');
+    } catch (error) {
+      handlePushError(error);
+    } finally {
+      state.push.busy = false;
+      updatePushUI();
+    }
+  }
+
+  async function sendTestPush({ quiet = false } = {}) {
+    try {
+      const data = await api('/api/push/test', { method: 'POST', body: {} });
+      if (data.ok) {
+        toast(quiet ? '테스트 알림을 보냈어요. 잠금 화면에서 확인해 보세요' : '테스트 알림을 보냈어요. 몇 초 안에 도착해요');
+      } else {
+        toast('테스트 알림이 도착하지 않았어요. 알림을 껐다 다시 켜 보세요.', 'error');
+      }
+    } catch (error) {
+      if (error && error.status === 404) {
+        // 서버가 재시작 등으로 구독을 잊은 경우: 이 기기 구독을 다시 등록하고 한 번 더 시도한다.
+        const subscription = await currentSubscription();
+        if (subscription) {
+          try {
+            await savePushSubscription(subscription);
+            const retry = await api('/api/push/test', { method: 'POST', body: {} });
+            if (retry.ok) {
+              toast('이 기기 알림을 다시 등록하고 테스트 알림을 보냈어요');
+              updatePushUI();
+              return;
+            }
+          } catch {
+            /* 아래 안내로 넘어간다 */
+          }
+        }
+        toast('이 기기 알림이 서버에 없어요. 알림을 껐다 다시 켜 주세요.', 'error');
+        return;
+      }
+      toastError(error);
+    }
+  }
+
+  // 앱을 열 때마다 알림 상태를 맞춘다(서버가 잊은 구독은 조용히 다시 등록).
+  async function syncPush() {
+    const support = pushSupport();
+    state.push.supported = support.ok;
+    state.push.reason = support.reason;
+    state.push.permission = typeof Notification !== 'undefined' ? Notification.permission : 'unsupported';
+    if (!support.ok) {
+      updatePushUI();
+      return;
+    }
+    const subscription = await currentSubscription();
+    if (subscription && state.push.permission === 'granted') {
+      state.push.subscribed = true;
+      state.push.endpoint = subscription.endpoint;
+      updatePushUI();
+      if (state.session) {
+        try {
+          await savePushSubscription(subscription);
+        } catch (error) {
+          console.warn('[push] 구독 재등록 실패', error && error.message);
+        }
+      }
+    } else {
+      state.push.subscribed = false;
+      state.push.endpoint = subscription ? subscription.endpoint : '';
+    }
+    updatePushUI();
+  }
+
+  function updatePushUI() {
+    const on = state.push.supported && state.push.permission === 'granted' && state.push.subscribed;
+    const busy = state.push.busy;
+    if (el.pushIcon) el.pushIcon.textContent = on ? '🔔' : '🔕';
+    if (el.pushLabel) el.pushLabel.textContent = on ? '알림 켜짐' : '알림 켜기';
+    if (el.pushToggle) {
+      el.pushToggle.classList.toggle('on', on);
+      el.pushToggle.classList.toggle('is-busy', busy);
+      el.pushToggle.setAttribute('aria-label', on ? '알림 켜짐 · 설정 열기' : '답변 알림 켜기');
+    }
+    if (!el.pushPanel) return;
+
+    let text = '';
+    let hint = '';
+    if (!state.push.supported) {
+      text = '이 화면에서는 알림을 켤 수 없어요.';
+      hint = state.push.reason || '';
+    } else if (state.push.permission === 'denied') {
+      text = '알림이 꺼져 있어요.';
+      hint = '아이폰 설정 > 알림 > AI 비서실에서 허용으로 바꾼 뒤 앱을 다시 열어 주세요.';
+    } else if (on) {
+      text = '이 기기에서 답변 알림을 받고 있어요.';
+      hint = '앱을 열지 않아도 잠금 화면에 답변 도착을 알려드려요.';
+    } else {
+      text = '답변이 도착하면 알림으로 알려드릴까요?';
+      hint = '알림을 켜면 앱을 열지 않아도 답변이 온 걸 바로 알 수 있어요.';
+    }
+    el.pushStateText.textContent = text;
+    el.pushHint.textContent = hint;
+    el.pushHint.hidden = !hint;
+
+    if (el.pushEnable) {
+      el.pushEnable.hidden = !(state.push.supported && state.push.permission !== 'denied' && !on);
+      el.pushEnable.disabled = busy;
+    }
+    if (el.pushTest) {
+      el.pushTest.hidden = !on;
+      el.pushTest.disabled = busy;
+    }
+    if (el.pushDisable) {
+      el.pushDisable.hidden = !on;
+      el.pushDisable.disabled = busy;
+    }
+  }
+
+  function openPushPanel() {
+    if (!el.pushPanel) return;
+    updatePushUI();
+    el.pushPanel.hidden = false;
+    el.pushToggle.setAttribute('aria-expanded', 'true');
+  }
+
+  function closePushPanel() {
+    if (!el.pushPanel || el.pushPanel.hidden) return;
+    el.pushPanel.hidden = true;
+    el.pushToggle.setAttribute('aria-expanded', 'false');
+  }
+
+  function togglePushPanel() {
+    if (!el.pushPanel) return;
+    if (el.pushPanel.hidden) openPushPanel();
+    else closePushPanel();
+  }
+
   // ── 폴링 ───────────────────────────────────────────────────────────────
   function startPolling() {
     if (startPolling.started) return;
@@ -1211,6 +1523,26 @@
     el.roomUndo.addEventListener('click', undoClear);
     el.logout.addEventListener('click', () => logout('로그아웃했어요.'));
 
+    // 알림 설정
+    if (el.pushToggle) {
+      el.pushToggle.addEventListener('click', (event) => {
+        event.stopPropagation();
+        togglePushPanel();
+      });
+    }
+    if (el.pushClose) el.pushClose.addEventListener('click', closePushPanel);
+    if (el.pushEnable) el.pushEnable.addEventListener('click', enablePush);
+    if (el.pushTest) el.pushTest.addEventListener('click', () => sendTestPush());
+    if (el.pushDisable) el.pushDisable.addEventListener('click', disablePush);
+    document.addEventListener('click', (event) => {
+      if (!el.pushPanel || el.pushPanel.hidden) return;
+      if (el.pushPanel.contains(event.target) || (el.pushToggle && el.pushToggle.contains(event.target))) return;
+      closePushPanel();
+    });
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') closePushPanel();
+    });
+
     for (const textarea of [el.roomInput, el.orderInput]) {
       textarea.addEventListener('keydown', (event) => {
         if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
@@ -1230,6 +1562,16 @@
     if (!secure) return;
     navigator.serviceWorker.register('sw.js').catch(() => {
       /* 등록에 실패해도 대시보드는 그대로 동작한다. */
+    });
+    // 알림을 탭해 앱이 열리면 화면을 즉시 새로 고침하고, 구독이 만료됐다는 신호가 오면 다시 등록한다.
+    navigator.serviceWorker.addEventListener('message', (event) => {
+      const type = event.data && event.data.type;
+      if (type === 'push-click' && state.session) {
+        if (state.tab === 'room') syncRoom();
+        else syncOrders();
+      } else if (type === 'push-resubscribe' && state.session) {
+        void syncPush();
+      }
     });
   }
 
@@ -1262,6 +1604,7 @@
     setMeetingGemini(state.geminiInMeeting);
     renderOrders();
     updateUndo();
+    updatePushUI();
 
     const session = configReady() ? loadSession() : null;
     setTimeout(() => el.boot.classList.add('done'), 120);

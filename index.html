@@ -68,9 +68,36 @@
     </div>
     <div class="header-actions">
       <span id="user-chip" class="user-chip" title="로그인한 계정"></span>
+      <button
+        id="push-toggle"
+        class="btn ghost sm push-toggle"
+        type="button"
+        aria-haspopup="dialog"
+        aria-expanded="false"
+        aria-controls="push-panel"
+        title="답변이 도착하면 잠금 화면에 알려드려요"
+      >
+        <span id="push-icon" class="push-icon" aria-hidden="true">🔔</span>
+        <span id="push-label" class="push-label">알림 켜기</span>
+      </button>
       <button id="logout-button" class="btn ghost sm" type="button">로그아웃</button>
     </div>
   </header>
+
+  <!-- 알림 설정 팝오버 -->
+  <div id="push-panel" class="push-panel" role="dialog" aria-modal="false" aria-labelledby="push-panel-title" hidden>
+    <div class="push-panel-head">
+      <h2 id="push-panel-title">🔔 알림</h2>
+      <button id="push-close" class="push-close" type="button" aria-label="알림 설정 닫기">✕</button>
+    </div>
+    <p id="push-state" class="push-state" role="status" aria-live="polite">알림 상태를 확인하는 중…</p>
+    <p id="push-hint" class="push-hint" hidden></p>
+    <div class="push-actions">
+      <button id="push-enable" class="btn primary sm" type="button" hidden>🔔 알림 켜기</button>
+      <button id="push-test" class="btn ghost sm" type="button" hidden>테스트 알림 보내기</button>
+      <button id="push-disable" class="btn ghost sm" type="button" hidden>알림 끄기</button>
+    </div>
+  </div>
 
   <nav class="tabs" role="tablist" aria-label="비서실 탭">
     <button id="tab-orders" class="tab active" role="tab" aria-selected="true" aria-controls="panel-orders" data-tab="orders" type="button">
