@@ -1778,6 +1778,9 @@ textarea:focus {
 .push-toggle {
   gap: 5px;
   color: var(--muted);
+  /* 헤더가 좁아도 라벨이 찌그러지거나 잘리지 않게 한다(560px 이하에서는 라벨을 숨김). */
+  flex: 0 0 auto;
+  min-width: max-content;
 }
 
 .push-toggle .push-icon {
@@ -1892,6 +1895,7 @@ textarea:focus {
 
   .push-toggle {
     padding: 7px 9px;
+    min-width: 0;
   }
 
   .push-panel {
