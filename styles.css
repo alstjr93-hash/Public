@@ -1776,7 +1776,7 @@ textarea:focus {
 
 /* ── 알림(웹 푸시) ───────────────────────────────────────────────────── */
 .push-toggle {
-  gap: 5px;
+  gap: 6px;
   color: var(--muted);
   /* 헤더가 좁아도 라벨이 찌그러지거나 잘리지 않게 한다(560px 이하에서는 라벨을 숨김). */
   flex: 0 0 auto;
@@ -1786,6 +1786,10 @@ textarea:focus {
 .push-toggle .push-icon {
   font-size: 13px;
   line-height: 1;
+  /* 이모지 글리프가 옆 글자를 덮지 않도록 폭을 고정한다. */
+  display: inline-block;
+  width: 1.05em;
+  text-align: center;
 }
 
 /* 알림이 켜져 있으면 노란 점을 붙여 한눈에 보이게 한다. */
