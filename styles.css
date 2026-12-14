@@ -578,6 +578,10 @@ code {
   border-radius: 13px;
 }
 
+.segmented.three {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
 .seg {
   display: inline-flex;
   align-items: center;
@@ -612,6 +616,10 @@ code {
 
 .dot.pickle {
   background: #4fcb92;
+}
+
+.dot.both {
+  background: linear-gradient(135deg, #b7a3ff 0 50%, #4fcb92 50% 100%);
 }
 
 textarea {
@@ -954,6 +962,78 @@ textarea:focus {
   padding: 0 4px;
 }
 
+.msg-name::before {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  margin-right: 5px;
+  vertical-align: middle;
+  background: var(--line-strong);
+}
+
+.msg.me .msg-name::before {
+  display: none;
+}
+
+.msg.pickle .msg-name {
+  color: var(--pickle-ink);
+}
+
+.msg.pickle .msg-name::before {
+  background: #4fcb92;
+}
+
+.msg.muse .msg-name {
+  color: var(--muse-ink);
+}
+
+.msg.muse .msg-name::before {
+  background: #b7a3ff;
+}
+
+/* 둘 다에게 보낸 1회 질문: 대상별 대기 줄 */
+.target-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: -2px 0 4px 41px;
+}
+
+.target-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border-radius: 999px;
+  padding: 3px 10px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+.target-badge.muse {
+  background: color-mix(in srgb, var(--muse) 55%, var(--surface-2));
+  color: var(--muse-ink);
+  border-color: var(--muse-line);
+}
+
+.target-badge.pickle {
+  background: color-mix(in srgb, var(--pickle) 55%, var(--surface-2));
+  color: var(--pickle-ink);
+  border-color: var(--pickle-line);
+}
+
+.target-badge.canceled {
+  border-style: dashed;
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 7%, var(--surface-2));
+  border-color: color-mix(in srgb, var(--danger) 28%, var(--line));
+}
+
 .bubble {
   border-radius: 17px;
   padding: 10px 14px;
@@ -1160,6 +1240,39 @@ textarea:focus {
   background: var(--surface);
   color: var(--ink);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+/* 1회 질문 답변 대상 (뮤즈 · 피클 · 둘 다) */
+.target-toggle {
+  flex: none;
+}
+
+.rtarget {
+  border: 0;
+  background: transparent;
+  border-radius: 8px;
+  padding: 6px 11px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--muted);
+  transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.rtarget.active {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.rtarget[data-target="pickle"].active {
+  background: var(--pickle);
+  color: var(--pickle-ink);
+  border-radius: 8px;
+}
+
+.rtarget[data-target="both"].active {
+  background: var(--muse);
+  color: var(--muse-ink);
 }
 
 .pills {

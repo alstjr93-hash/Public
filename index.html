@@ -40,7 +40,7 @@
 
     <ul class="login-facts">
       <li><strong>한 방에 셋</strong> 나 · 피클 · 메타 뮤즈</li>
-      <li><strong>답은 각자 몫만</strong> 뮤즈는 web·agent-room, 피클은 pickle</li>
+      <li><strong>답은 골라서</strong> 뮤즈에게 · 피클에게 · 둘 다에게</li>
       <li><strong>기록은 100건</strong> 대기·미확인은 지워지지 않음</li>
     </ul>
   </div>
@@ -85,12 +85,15 @@
 
           <div class="field">
             <span class="field-label" id="target-label">대상</span>
-            <div class="segmented" role="radiogroup" aria-labelledby="target-label">
+            <div class="segmented three" role="radiogroup" aria-labelledby="target-label">
               <button class="seg active" type="button" role="radio" aria-checked="true" data-target="web">
                 <span class="dot muse" aria-hidden="true"></span> 메타 뮤즈
               </button>
               <button class="seg" type="button" role="radio" aria-checked="false" data-target="pickle">
                 <span class="dot pickle" aria-hidden="true"></span> 피클 AI
+              </button>
+              <button class="seg" type="button" role="radio" aria-checked="false" data-target="both">
+                <span class="dot both" aria-hidden="true"></span> 둘 다
               </button>
             </div>
             <p class="hint" id="target-hint">기획·카피·아이디어는 뮤즈, 실행·확인은 피클이 맡아요.</p>
@@ -150,6 +153,11 @@
                 <button class="pill" type="button" role="radio" aria-checked="false" data-turns="6">6턴</button>
                 <button class="pill" type="button" role="radio" aria-checked="false" data-turns="8">8턴</button>
               </div>
+              <div id="room-target" class="mode-toggle target-toggle" role="radiogroup" aria-label="1회 질문 답변 대상">
+                <button class="rtarget active" type="button" role="radio" aria-checked="true" data-target="web">뮤즈</button>
+                <button class="rtarget" type="button" role="radio" aria-checked="false" data-target="pickle">피클</button>
+                <button class="rtarget" type="button" role="radio" aria-checked="false" data-target="both">둘 다</button>
+              </div>
             </div>
 
             <label class="composer-input" for="room-input">
@@ -181,7 +189,7 @@
           </div>
           <div class="card rail-card note">
             <h3>이 방의 규칙</h3>
-            <p>뮤즈는 기획·카피, 피클은 실행·확인. 회의는 서버가 턴 수를 세어 마지막 턴에서 멈춰요. 대기 중인 메시지·회의는 <strong>취소</strong> 버튼으로 바로 멈출 수 있어요.</p>
+            <p>뮤즈는 기획·카피, 피클은 실행·확인. 1회 질문은 <strong>뮤즈·피클·둘 다</strong> 중에 골라 보낼 수 있어요. 회의는 서버가 턴 수를 세어 마지막 턴에서 멈춰요. 대기 중인 메시지·회의는 <strong>취소</strong> 버튼으로 바로 멈출 수 있어요.</p>
           </div>
         </aside>
       </div>

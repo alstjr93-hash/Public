@@ -33,7 +33,16 @@
   const TARGET_HINTS = {
     web: '기획·카피·아이디어는 뮤즈, 실행·확인은 피클이 맡아요.',
     pickle: '브라우저·메일·실행은 피클이 맡아요. 결과를 직접 확인해 옵니다.',
+    both: '같은 질문을 뮤즈와 피클에게 함께 보내요. 답변은 각자 따로 와요.',
   };
+
+  const TARGET_LABELS = {
+    web: '메타 뮤즈',
+    pickle: '피클 AI',
+    both: '뮤즈와 피클',
+  };
+
+  const TARGETS = ['web', 'pickle', 'both'];
 
   const timeFmt = new Intl.DateTimeFormat('ko-KR', {
     hour: '2-digit',
@@ -75,6 +84,8 @@
       targetLabel: $('target-label'),
       targetHint: $('target-hint'),
       segments: Array.from(document.querySelectorAll('.seg')),
+      roomTargets: Array.from(document.querySelectorAll('.rtarget')),
+      roomTargetRow: $('room-target'),
       roomStatus: $('room-status'),
       roomMessages: $('room-messages'),
       roomEmpty: $('room-empty'),
@@ -263,6 +274,7 @@
 
   function toastError(error) {
     if (!error || error.kind === 'unauthorized') return;
+    console.warn('[api] 요청 실패', (error && error.stack) || error);
     if (error.kind === 'network') {
       toast('릴레이 서버에 연결하지 못했어요. Render 무료 플랜은 첫 요청이 느려요.', 'error');
     } else if (error.kind === 'timeout') {
@@ -449,7 +461,7 @@
     el.orderList.replaceChildren();
     el.orderEmpty.hidden = items.length > 0;
     for (const item of items) {
-      const speaker = item.source === 'pickle' ? SPEAKERS.pickle : SPEAKERS.muse;
+      const speaker = speakerOf(item.source);
       const canceled = item.status === 'canceled';
       const done = item.status === 'done' && item.reply;
       const statusClass = canceled ? ' canceled' : done ? ' done' : '';
@@ -538,16 +550,23 @@
     try {
       const data = await api('/api/muse-chat/send', {
         method: 'POST',
-        body: { message, source: state.target, meeting_turns: 1 },
+        body: {
+          message,
+          target: state.target,
+          // 구버전 릴레이 호환: target을 모르면 source만 보고 뮤즈/피클을 고른다.
+          source: state.target === 'pickle' ? 'pickle' : 'web',
+          meeting_turns: 1,
+        },
       });
-      if (data.item) {
-        state.orders.push(data.item);
+      const created = Array.isArray(data.items) && data.items.length ? data.items : data.item ? [data.item] : [];
+      if (created.length) {
+        state.orders.push(...created);
         persistOrders();
         renderOrders();
       }
       el.orderInput.value = '';
       el.orderInput.focus();
-      toast(`${state.target === 'pickle' ? '피클 AI' : '메타 뮤즈'}에게 전달했어요`);
+      toast(`${TARGET_LABELS[state.target] || TARGET_LABELS.web}에게 전달했어요`);
     } catch (error) {
       toastError(error);
     } finally {
@@ -642,6 +661,38 @@
     el.roomUndo.disabled = state.hidden.size === 0;
   }
 
+  function sameQuestion(a, b) {
+    if (!a || !b || a.meeting_id || b.meeting_id) return false;
+    // 같은 질문을 같은 대상에게 두 번 보낸 경우까지 묶지 않도록 서로 다른 대상일 때만 공유로 본다.
+    if (a.source === b.source) return false;
+    if (stripMeetingHeader(a.message) !== stripMeetingHeader(b.message)) return false;
+    const gap = Math.abs(new Date(a.created_at || 0).getTime() - new Date(b.created_at || 0).getTime());
+    return gap < 5000;
+  }
+
+  function sharedQuestionIds(items) {
+    const shared = new Set();
+    for (let index = 0; index < items.length; index += 1) {
+      const next = items[index + 1];
+      if (sameQuestion(items[index], next)) {
+        shared.add(items[index].id);
+        shared.add(next.id);
+      }
+    }
+    return shared;
+  }
+
+  function targetPendingRow(item) {
+    const speaker = speakerOf(item.source);
+    const canceled = item.status === 'canceled';
+    const label = canceled
+      ? `🚫 ${speaker.label} · 보내지 않았어요`
+      : `⏳ ${speaker.label} 답변 대기`;
+    const badge = h('div', { class: `target-badge ${speaker.key}${canceled ? ' canceled' : ''}` }, label);
+    if (canceled) return h('div', { class: 'target-row' }, badge);
+    return h('div', { class: 'target-row' }, badge, cancelButton(item));
+  }
+
   function renderRoom() {
     const items = state.feed.filter((item) => !state.hidden.has(item.id));
     const nearBottom =
@@ -656,8 +707,11 @@
         : '아직 대화가 없어요. 아래에서 질문하거나 자동 회의를 시작해 보세요.';
     }
 
+    const shared = sharedQuestionIds(items);
+
     let lastDay = '';
-    for (const item of items) {
+    for (let index = 0; index < items.length; index += 1) {
+      const item = items[index];
       const day = fmtDay(item.created_at);
       if (day && day !== lastDay) {
         el.roomMessages.append(h('div', { class: 'day-divider' }, day));
@@ -672,7 +726,18 @@
         continue;
       }
 
-      el.roomMessages.append(bubble('me', stripMeetingHeader(item.message), item, { label: '나', short: '나' }));
+      // 같은 질문을 둘 다에게 보낸 경우: 질문은 한 번만 그리고, 대상별 대기·답변을 아래에 붙인다.
+      const prev = items[index - 1];
+      const isShared = shared.has(item.id);
+      const continuation = isShared && prev && shared.has(prev.id) && sameQuestion(prev, item);
+      if (!continuation) {
+        el.roomMessages.append(
+          bubble('me', stripMeetingHeader(item.message), item, { label: '나', short: '나' }, { cancel: !isShared }),
+        );
+      }
+      if (isShared && item.status !== 'done') {
+        el.roomMessages.append(targetPendingRow(item));
+      }
       if (item.status === 'done' && item.reply) {
         const speaker = speakerOf(item.source);
         el.roomMessages.append(bubble(speaker.key, item.reply, item, speaker));
@@ -691,7 +756,7 @@
     }
   }
 
-  function bubble(side, text, item, speaker) {
+  function bubble(side, text, item, speaker, options = {}) {
     const isMe = side === 'me';
     const meta = h('div', { class: 'msg-meta' });
     if (item.meeting_id) {
@@ -702,7 +767,7 @@
     }
     const time = isMe ? fmtTime(item.created_at) : fmtTime(item.replied_at || item.created_at);
     if (time) meta.append(h('time', { datetime: item.replied_at || item.created_at }, time));
-    if (item.status === 'pending') meta.append(cancelButton(item));
+    if (item.status === 'pending' && options.cancel !== false) meta.append(cancelButton(item));
 
     const body = h(
       'div',
@@ -830,20 +895,29 @@
     const body = {
       message,
       meeting_turns: meeting ? state.turns : 1,
-      source: meeting ? 'agent-room' : 'web',
+      // 회의는 서버 규칙대로 뮤즈가 시작하고, 1회 질문은 고른 대상에게 보낸다.
+      source: meeting ? 'agent-room' : state.target === 'pickle' ? 'pickle' : 'web',
     };
+    if (!meeting) body.target = state.target;
 
     state.busy.room = true;
     setBusy(el.roomSend, true);
     try {
       const data = await api('/api/muse-chat/send', { method: 'POST', body });
       el.roomInput.value = '';
-      if (data.item && !state.feed.some((item) => item.id === data.item.id)) {
-        state.feed.push(data.item);
+      const created = Array.isArray(data.items) && data.items.length ? data.items : data.item ? [data.item] : [];
+      for (const item of created) {
+        if (!state.feed.some((existing) => existing.id === item.id)) state.feed.push(item);
       }
       state.forceScroll = true;
       renderRoom();
-      toast(meeting ? `${state.turns}턴 회의를 시작했어요` : '메타 뮤즈에게 전달했어요');
+      toast(
+        meeting
+          ? `${state.turns}턴 회의를 시작했어요`
+          : state.target === 'both'
+            ? '뮤즈와 피클에게 함께 보냈어요'
+            : `${TARGET_LABELS[state.target] || TARGET_LABELS.web}에게 전달했어요`,
+      );
       await syncRoom();
       el.roomInput.focus();
     } catch (error) {
@@ -872,6 +946,19 @@
   }
 
   // ── 모드 / 턴 수 ───────────────────────────────────────────────────────
+  function updateRoomHint() {
+    if (state.mode === 'meeting') {
+      el.roomHint.textContent = `${state.turns}턴 · 약 ${Math.round(state.turns * 2.5)}분 걸려요. 뮤즈와 피클이 번갈아 답해요.`;
+      return;
+    }
+    el.roomHint.textContent =
+      state.target === 'both'
+        ? '뮤즈와 피클에게 같은 질문을 함께 보내요. 보통 1분 안에 각각 답해요.'
+        : state.target === 'pickle'
+          ? '피클이 직접 실행해 확인한 뒤 답해요.'
+          : '답변은 보통 1분 안에 도착해요.';
+  }
+
   function setMode(mode) {
     state.mode = mode === 'meeting' ? 'meeting' : 'single';
     const meeting = state.mode === 'meeting';
@@ -880,13 +967,12 @@
     el.modeSingle.setAttribute('aria-pressed', String(!meeting));
     el.modeMeeting.setAttribute('aria-pressed', String(meeting));
     el.turnPills.hidden = !meeting;
+    if (el.roomTargetRow) el.roomTargetRow.hidden = meeting;
     el.roomInput.placeholder = meeting
       ? '회의 주제를 입력하세요 (예: 12월 콘텐츠 캘린더 기획)'
       : '질문을 입력하세요 (예: 이번 주 할 일 정리)';
     el.roomSend.textContent = meeting ? '회의 시작' : '보내기';
-    el.roomHint.textContent = meeting
-      ? `${state.turns}턴 · 약 ${Math.round(state.turns * 2.5)}분 걸려요. 뮤즈와 피클이 번갈아 답해요.`
-      : '답변은 보통 1분 안에 도착해요.';
+    updateRoomHint();
     sessionStorage.setItem(KEYS.mode, state.mode);
   }
 
@@ -903,13 +989,19 @@
   }
 
   function setTarget(target) {
-    state.target = target === 'pickle' ? 'pickle' : 'web';
+    state.target = TARGETS.includes(target) ? target : 'web';
     for (const segment of el.segments) {
       const active = segment.dataset.target === state.target;
       segment.classList.toggle('active', active);
       segment.setAttribute('aria-checked', String(active));
     }
+    for (const segment of el.roomTargets || []) {
+      const active = segment.dataset.target === state.target;
+      segment.classList.toggle('active', active);
+      segment.setAttribute('aria-checked', String(active));
+    }
     el.targetHint.textContent = TARGET_HINTS[state.target];
+    updateRoomHint();
     sessionStorage.setItem(KEYS.target, state.target);
   }
 
@@ -943,6 +1035,9 @@
   function bindEvents() {
     el.orderForm.addEventListener('submit', sendOrder);
     for (const segment of el.segments) {
+      segment.addEventListener('click', () => setTarget(segment.dataset.target));
+    }
+    for (const segment of el.roomTargets || []) {
       segment.addEventListener('click', () => setTarget(segment.dataset.target));
     }
 
@@ -986,7 +1081,7 @@
     const turns = Number(sessionStorage.getItem(KEYS.turns));
     state.turns = [4, 6, 8].includes(turns) ? turns : 4;
     const target = sessionStorage.getItem(KEYS.target);
-    state.target = target === 'pickle' ? 'pickle' : 'web';
+    state.target = TARGETS.includes(target) ? target : 'web';
     const orders = readJSON(KEYS.orders, []);
     state.orders = Array.isArray(orders) ? orders.filter((item) => item && item.id) : [];
     const hidden = readJSON(KEYS.hidden, []);
