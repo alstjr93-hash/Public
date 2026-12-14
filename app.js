@@ -1408,6 +1408,9 @@
       el.pushToggle.classList.toggle('on', on);
       el.pushToggle.classList.toggle('is-busy', busy);
       el.pushToggle.setAttribute('aria-label', on ? '알림 켜짐 · 설정 열기' : '답변 알림 켜기');
+      // 꺼져 있을 땐 누르면 바로 권한을 묻고, 켜져 있을 땐 설정 패널이 열린다.
+      el.pushToggle.setAttribute('aria-haspopup', on ? 'dialog' : 'false');
+      el.pushToggle.title = on ? '알림 설정 열기 · 테스트 알림 보내기' : '한 번만 누르면 답변 알림을 켜요';
     }
     if (!el.pushPanel) return;
 
@@ -1444,10 +1447,19 @@
     }
   }
 
+  // 패널을 방금 연 탭이 바깥 클릭으로 오인돼 바로 닫히지 않도록 여는 시각을 기억한다.
+  let pushPanelOpenedAt = 0;
+
+  // 지금 이 기기에서 알림을 받고 있는 상태인지(권한 허용 + 구독 등록 완료).
+  function pushIsOn() {
+    return Boolean(state.push.supported && state.push.permission === 'granted' && state.push.subscribed);
+  }
+
   function openPushPanel() {
     if (!el.pushPanel) return;
     updatePushUI();
     el.pushPanel.hidden = false;
+    pushPanelOpenedAt = Date.now();
     el.pushToggle.setAttribute('aria-expanded', 'true');
   }
 
@@ -1461,6 +1473,20 @@
     if (!el.pushPanel) return;
     if (el.pushPanel.hidden) openPushPanel();
     else closePushPanel();
+  }
+
+  // 헤더의 알림 버튼 한 번으로 끝내기:
+  //  · 아직 꺼져 있으면 패널을 거치지 않고 곧바로 권한 요청 → 구독 등록까지 진행한다.
+  //    (아이폰은 사용자가 탭한 그 순간의 제스처 안에서 권한 팝업을 띄워야 확실히 뜬다.)
+  //  · 이미 켜져 있으면 설정 패널을 열어 테스트 알림·끄기를 고를 수 있게 한다.
+  function onPushToggleTap() {
+    if (state.push.busy) return;
+    if (pushIsOn()) {
+      togglePushPanel();
+      return;
+    }
+    closePushPanel();
+    void enablePush();
   }
 
   // ── 폴링 ───────────────────────────────────────────────────────────────
@@ -1523,19 +1549,22 @@
     el.roomUndo.addEventListener('click', undoClear);
     el.logout.addEventListener('click', () => logout('로그아웃했어요.'));
 
-    // 알림 설정
+    // 알림: 꺼져 있으면 탭 한 번에 바로 권한을 요청하고, 켜져 있으면 설정 패널을 연다.
     if (el.pushToggle) {
       el.pushToggle.addEventListener('click', (event) => {
         event.stopPropagation();
-        togglePushPanel();
+        onPushToggleTap();
       });
     }
     if (el.pushClose) el.pushClose.addEventListener('click', closePushPanel);
     if (el.pushEnable) el.pushEnable.addEventListener('click', enablePush);
     if (el.pushTest) el.pushTest.addEventListener('click', () => sendTestPush());
     if (el.pushDisable) el.pushDisable.addEventListener('click', disablePush);
+    // 패널 밖을 누르면 닫는다. 여는 데 쓰인 탭이 같은 이벤트로 닫아 버리지 않도록
+    // 열린 시각(350ms)과 대상 요소를 함께 확인한다(모바일 사파리에서 열리자마자 닫히던 문제).
     document.addEventListener('click', (event) => {
       if (!el.pushPanel || el.pushPanel.hidden) return;
+      if (Date.now() - pushPanelOpenedAt < 350) return;
       if (el.pushPanel.contains(event.target) || (el.pushToggle && el.pushToggle.contains(event.target))) return;
       closePushPanel();
     });
