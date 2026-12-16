@@ -578,9 +578,12 @@
       const done = item.status === 'done' && item.reply;
       const statusClass = canceled ? ' canceled' : done ? ' done' : '';
       const statusLabel = canceled ? '🚫 취소됨' : done ? '답변 완료' : '답변 대기';
+      // 내가 보낸 지시가 아니라 뮤즈가 직접 올린 글(author)이면 카드에 발신자를 표시한다.
+      const author = item.author ? speakerOf(item.author) : null;
       const top = h(
         'div',
         { class: 'order-top' },
+        author ? h('span', { class: `target-chip ${author.key}` }, `${author.label} 발신`) : null,
         h('span', { class: `target-chip ${speaker.key}` }, speaker.label),
         h('span', { class: `status-chip${statusClass}` }, statusLabel),
         h('span', { class: 'order-time' }, fmtTime(item.created_at)),
@@ -857,8 +860,13 @@
       const isShared = shared.has(item.id);
       const continuation = isShared && prev && shared.has(prev.id) && sameQuestion(prev, item);
       if (!continuation) {
+        // item.author가 있으면 그 AI가 직접 올린 글(예: 메타 뮤즈가 from-muse로 보낸 발제)이다.
+        // 사용자가 쓴 글이 아니므로 '나'가 아니라 그 발신자 이름·아바타로 그린다(server: v1.9.0).
+        const author = item.author ? speakerOf(item.author) : null;
         el.roomMessages.append(
-          bubble('me', stripMeetingHeader(item.message), item, { label: '나', short: '나' }, { cancel: !isShared }),
+          author
+            ? bubble(author.key, stripMeetingHeader(item.message), item, author, { cancel: !isShared })
+            : bubble('me', stripMeetingHeader(item.message), item, { label: '나', short: '나' }, { cancel: !isShared }),
         );
       }
       if (isShared && item.status !== 'done') {
