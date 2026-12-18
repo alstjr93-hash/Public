@@ -62,21 +62,23 @@
   <!-- 상단 고정 바: 메뉴(≡) · 방 이름 · 검색 · 알림 -->
   <header class="app-header room-bar">
     <div class="bar-inner">
-      <button
-        id="drawer-open"
-        class="bar-btn"
-        type="button"
-        aria-label="메뉴 열기 (검색·회의·규칙)"
-        aria-haspopup="dialog"
-        aria-expanded="false"
-        aria-controls="drawer"
-        title="메뉴 · 검색 · 회의 상태"
-      >≡</button>
+      <div class="bar-capsule bar-left">
+        <button
+          id="drawer-open"
+          class="bar-btn"
+          type="button"
+          aria-label="메뉴 열기 (검색·회의·규칙)"
+          aria-haspopup="dialog"
+          aria-expanded="false"
+          aria-controls="drawer"
+          title="메뉴 · 검색 · 회의 상태"
+        >≡</button>
+      </div>
       <div class="bar-title">
         <h1>Mason Talk <span class="room-count" title="참여자 3명 (나 · 피클 · 메타 뮤즈)">3</span></h1>
         <p id="room-status" class="room-status" role="status">메시지를 보내면 대화가 시작돼요</p>
       </div>
-      <div class="bar-actions">
+      <div class="bar-actions bar-capsule bar-right">
         <button id="search-button" class="bar-btn" type="button" aria-label="대화 검색" title="대화 검색">🔍</button>
         <button
           id="push-toggle"
@@ -140,17 +142,20 @@
     </div>
 
     <div class="composer">
+      <div id="attach-preview" class="attach-preview" aria-label="첨부한 사진" hidden></div>
       <div class="composer-inner">
         <button
           id="plus-button"
           class="plus-btn"
           type="button"
-          aria-label="보내기 설정 (1회 질문 · 자동 회의 · 기본 대상)"
+          aria-label="보내기 설정 (사진 첨부 · 1회 질문 · 자동 회의 · 기본 대상)"
           aria-haspopup="dialog"
           aria-expanded="false"
           aria-controls="plus-sheet"
-          title="1회 질문 / 자동 회의(4·6·8턴) · 기본 대상"
+          title="사진 첨부 · 1회 질문 / 자동 회의(4·6·8턴) · 기본 대상"
         >+</button>
+        <input id="photo-input" type="file" accept="image/jpeg,image/png,image/webp,image/gif,image/*" multiple hidden>
+        <input id="camera-input" type="file" accept="image/*" capture="environment" hidden>
         <div class="composer-input">
           <textarea
             id="room-input"
@@ -231,15 +236,33 @@
   </aside>
 </div>
 
-<!-- ────────────────────────────── + 보내기 설정 시트 ────────────────────────────── -->
+<!-- ────────────────────────────── + 보내기 설정 시트 (카톡 스타일 바텀시트) ────────────────────────────── -->
 <div id="plus-sheet" class="sheet-root" hidden>
   <div id="plus-backdrop" class="sheet-backdrop"></div>
   <div class="sheet-panel" role="dialog" aria-modal="true" aria-labelledby="plus-sheet-title">
+    <div class="sheet-grab" aria-hidden="true"></div>
     <div class="sheet-head">
-      <h2 id="plus-sheet-title">보내기 설정</h2>
+      <h2 id="plus-sheet-title">보내기</h2>
       <button id="plus-close" class="drawer-close" type="button" aria-label="보내기 설정 닫기">✕</button>
     </div>
     <div class="sheet-body">
+      <div class="sheet-section attach-section">
+        <h3>사진 첨부 <small>최대 4장 · 자동으로 줄여서 보내요</small></h3>
+        <div class="sheet-attach-list">
+          <button id="photo-pick" class="sheet-row" type="button">
+            <span class="sheet-row-icon photo" aria-hidden="true">🖼️</span>
+            <span class="sheet-row-text"><b>사진 선택</b><small>갤러리에서 여러 장 고르기</small></span>
+            <span class="sheet-row-arrow" aria-hidden="true">›</span>
+          </button>
+          <button id="camera-pick" class="sheet-row" type="button">
+            <span class="sheet-row-icon camera" aria-hidden="true">📷</span>
+            <span class="sheet-row-text"><b>카메라 촬영</b><small>바로 찍어서 보내기</small></span>
+            <span class="sheet-row-arrow" aria-hidden="true">›</span>
+          </button>
+        </div>
+        <p id="attach-hint" class="hint" hidden></p>
+      </div>
+      <div class="sheet-divider" aria-hidden="true"></div>
       <div class="sheet-section">
         <h3>방식</h3>
         <div class="mode-toggle" role="group" aria-label="입력 모드">
@@ -270,6 +293,13 @@
       <button id="plus-done" class="btn primary full" type="button">이 설정으로 닫기</button>
     </div>
   </div>
+</div>
+
+<!-- ────────────────────────────── 사진 라이트박스 (전체화면 보기) ────────────────────────────── -->
+<div id="lightbox" class="lightbox" role="dialog" aria-modal="true" aria-label="사진 크게 보기" hidden>
+  <button id="lightbox-close" class="lightbox-close" type="button" aria-label="사진 닫기">✕</button>
+  <div id="lightbox-stage" class="lightbox-stage"></div>
+  <p id="lightbox-caption" class="lightbox-caption"></p>
 </div>
 
 <!-- 알림 설정 팝오버 (기존 유지) -->

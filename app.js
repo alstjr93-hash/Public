@@ -62,6 +62,18 @@
     { name: 'all', target: 'both', label: '모두에게' },
   ];
 
+  // 이미지 첨부: 최대 4장 · 긴 변 1280px · JPEG 0.82 · 서버 상한(장당 base64 600KB)
+  const MAX_IMAGES = 4;
+  const IMAGE_MAX_SIDE = 1280;
+  const IMAGE_QUALITY = 0.82;
+  const MAX_IMAGE_B64_CHARS = 600 * 1024;
+  const IMAGE_DATA_URL_RE = /^data:(image\/(?:jpeg|jpg|png|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i;
+  // 압축 입력용: iPhone HEIC처럼 브라우저가 canvas로 JPEG 변환할 수 있는 다른 image/* 형식도 받아 둔다.
+  const SOURCE_DATA_URL_RE = /^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i;
+  const IMAGE_MIMES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+  // 텍스트 없이 사진만 보낼 때 서버가 채워 주는 본문 — 말풍선에는 사진만 그리고 글은 감춘다.
+  const IMAGE_PLACEHOLDER_RE = /^\(사진 \d+장\)$/;
+
   // 한글 자판 입력 중간 상태(ㅍ, ㅁ …)도 걸리도록 호환용 자모를 초성(ᄑ …)으로 바꿔 비교한다.
   const COMPAT_JAMO = 'ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ';
   const CHOSEONG_JAMO = 'ᄀᄁᄂᄃᄄᄅᄆᄇᄈᄉᄊᄋᄌᄍᄎᄏᄐᄑᄒ';
@@ -428,6 +440,16 @@
       roomClear: $('room-clear'),
       roomUndo: $('room-undo'),
       plusButton: $('plus-button'),
+      attachPreview: $('attach-preview'),
+      photoInput: $('photo-input'),
+      cameraInput: $('camera-input'),
+      photoPick: $('photo-pick'),
+      cameraPick: $('camera-pick'),
+      attachHint: $('attach-hint'),
+      lightbox: $('lightbox'),
+      lightboxClose: $('lightbox-close'),
+      lightboxStage: $('lightbox-stage'),
+      lightboxCaption: $('lightbox-caption'),
       sheetRoot: $('plus-sheet'),
       sheetBackdrop: $('plus-backdrop'),
       sheetClose: $('plus-close'),
@@ -466,6 +488,9 @@
     mode: 'single',
     turns: 4,
     feed: [],
+    attachments: [],
+    attachBusy: 0,
+    lightbox: { open: false, images: [], index: 0 },
     hidden: new Set(),
     expanded: new Set(),
     filter: 'all', // all | meeting | mine
@@ -525,6 +550,260 @@
   function dayKeyOf(iso) {
     const date = new Date(iso);
     return Number.isNaN(date.getTime()) ? '' : dayKeyFmt.format(date);
+  }
+
+  // ── 이미지 첨부 (검증 · 캔버스 리사이즈/압축) ──────────────────────────
+  function normalizeStoredImages(images) {
+    if (!Array.isArray(images)) return [];
+    const result = [];
+    for (const raw of images) {
+      if (result.length >= MAX_IMAGES) break;
+      if (!raw || typeof raw !== 'object') continue;
+      const dataUrl = typeof raw.data_url === 'string' ? raw.data_url.trim() : '';
+      const match = IMAGE_DATA_URL_RE.exec(dataUrl);
+      if (!match) continue;
+      const mime = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+      if (!IMAGE_MIMES.includes(mime)) continue;
+      const cleanName =
+        typeof raw.name === 'string' ? raw.name.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 120) : '';
+      const ext = mime === 'image/jpeg' ? 'jpg' : mime.split('/')[1];
+      result.push({
+        name: cleanName || `photo-${result.length + 1}.${ext}`,
+        mime_type: mime,
+        data_url: dataUrl,
+      });
+    }
+    return result;
+  }
+
+  // 긴 변이 maxSide를 넘으면 비율을 지켜 줄인다(작은 사진은 그대로).
+  function targetDims(width, height, maxSide = IMAGE_MAX_SIDE) {
+    const w = Math.max(1, Math.round(Number(width) || 0));
+    const h = Math.max(1, Math.round(Number(height) || 0));
+    const longest = Math.max(w, h);
+    if (!longest || longest <= maxSide) return { width: w, height: h };
+    const scale = maxSide / longest;
+    return { width: Math.max(1, Math.round(w * scale)), height: Math.max(1, Math.round(h * scale)) };
+  }
+
+  function readFileAsDataURL(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('파일을 읽지 못했어요.'));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function loadImageElement(src) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error('이미지를 불러오지 못했어요.'));
+      img.src = src;
+    });
+  }
+
+  function safeFileName(name, ext) {
+    const base = String(name || '')
+      .replace(/[\u0000-\u001f\u007f]/g, '')
+      .trim()
+      .replace(/\.[A-Za-z0-9]+$/, '');
+    return `${(base || 'photo').slice(0, 80)}.${ext}`;
+  }
+
+  // 고른 사진을 브라우저 <canvas>로 긴 변 1280px·JPEG quality 0.82로 줄여 보낸다.
+  // 여전히 서버 상한(600KB)을 넘으면 품질을 낮추고 해상도도 줄여 다시 시도한다.
+  // GIF(움직이는 사진)는 용량이 허용 범위면 원본 그대로 둔다(캔버스에 그리면 첫 장만 남음).
+  async function compressImageFile(file) {
+    const original = await readFileAsDataURL(file);
+    const match = SOURCE_DATA_URL_RE.exec(original);
+    if (!match) throw new Error('이미지 파일이 아니에요.');
+    const originalMime = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+    const originalWithinLimit = original.length <= MAX_IMAGE_B64_CHARS && IMAGE_MIMES.includes(originalMime);
+    if (originalMime === 'image/gif' && originalWithinLimit) {
+      return { name: safeFileName(file && file.name, 'gif'), mime_type: 'image/gif', data_url: original };
+    }
+    try {
+      const img = await loadImageElement(original);
+      const naturalW = Number(img.naturalWidth || img.width || 0);
+      const naturalH = Number(img.naturalHeight || img.height || 0);
+      if (!naturalW || !naturalH) throw new Error('이미지 크기를 알 수 없어요.');
+      let maxSide = IMAGE_MAX_SIDE;
+      let quality = IMAGE_QUALITY;
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const { width, height } = targetDims(naturalW, naturalH, maxSide);
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext && canvas.getContext('2d');
+        if (!ctx) throw new Error('캔버스를 쓸 수 없어요.');
+        // 투명 PNG를 JPEG로 바꾸면 검게 변하므로 흰 바탕을 깐다.
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, width, height);
+        ctx.drawImage(img, 0, 0, width, height);
+        const out = canvas.toDataURL('image/jpeg', quality);
+        if (typeof out !== 'string' || !/^data:image\/jpeg;base64,/i.test(out) || out.length <= 23) {
+          throw new Error('압축에 실패했어요.');
+        }
+        if (out.length <= MAX_IMAGE_B64_CHARS) {
+          return { name: safeFileName(file && file.name, 'jpg'), mime_type: 'image/jpeg', data_url: out };
+        }
+        quality = Math.max(0.5, Number((quality - 0.12).toFixed(2)));
+        maxSide = Math.max(640, Math.round(maxSide * 0.8));
+      }
+      throw new Error('용량을 줄여도 한 장 최대 크기(600KB)를 넘어요.');
+    } catch (error) {
+      // 브라우저가 이미지·캔버스를 다루지 못하면(테스트 환경 등) 원본이 허용 범위 안일 때만 그대로 보낸다.
+      if (originalWithinLimit) {
+        const ext = originalMime === 'image/jpeg' ? 'jpg' : originalMime.split('/')[1];
+        return { name: safeFileName(file && file.name, ext), mime_type: originalMime, data_url: original };
+      }
+      throw error instanceof Error ? error : new Error('사진을 첨부하지 못했어요.');
+    }
+  }
+
+  async function addPhotoFiles(fileList) {
+    const files = Array.from(fileList || []).filter(Boolean);
+    if (!files.length) return;
+    const room = MAX_IMAGES - state.attachments.length;
+    if (room <= 0) {
+      toast(`사진은 최대 ${MAX_IMAGES}장까지 첨부할 수 있어요.`, 'error');
+      return;
+    }
+    const accepted = files.filter(
+      (file) => /^image\//i.test(String(file.type || '')) || /\.(jpe?g|png|webp|gif)$/i.test(String(file.name || '')),
+    );
+    if (!accepted.length) {
+      toast('사진 파일만 첨부할 수 있어요.', 'error');
+      return;
+    }
+    if (accepted.length > room) toast(`사진은 최대 ${MAX_IMAGES}장이라서 ${room}장만 첨부했어요.`);
+    const picks = accepted.slice(0, room);
+    const before = state.attachments.length;
+    state.attachBusy += picks.length;
+    updateAttachHint();
+    for (const file of picks) {
+      try {
+        const image = await compressImageFile(file);
+        if (state.attachments.length < MAX_IMAGES) {
+          state.attachments.push(image);
+          renderAttachments();
+        }
+      } catch (error) {
+        toast(error && error.message ? error.message : '사진을 첨부하지 못했어요.', 'error');
+      } finally {
+        state.attachBusy = Math.max(0, state.attachBusy - 1);
+        updateAttachHint();
+      }
+    }
+    renderAttachments();
+    if (state.attachments.length > before) closeSheet();
+  }
+
+  function removeAttachment(index) {
+    state.attachments.splice(index, 1);
+    renderAttachments();
+    updateAttachHint();
+  }
+
+  function clearAttachments() {
+    state.attachments = [];
+    state.attachBusy = 0;
+    if (el.attachPreview) {
+      el.attachPreview.replaceChildren();
+      el.attachPreview.hidden = true;
+    }
+    if (el.plusButton) {
+      el.plusButton.classList.remove('has-attach');
+      delete el.plusButton.dataset.count;
+    }
+    updateAttachHint();
+  }
+
+  function updateAttachHint() {
+    if (!el.attachHint) return;
+    if (state.attachBusy > 0) {
+      el.attachHint.hidden = false;
+      el.attachHint.textContent = `사진을 줄이는 중… (${state.attachBusy})`;
+    } else if (state.attachments.length >= MAX_IMAGES) {
+      el.attachHint.hidden = false;
+      el.attachHint.textContent = `사진 ${MAX_IMAGES}장을 모두 첨부했어요.`;
+    } else {
+      el.attachHint.hidden = true;
+      el.attachHint.textContent = '';
+    }
+  }
+
+  function renderAttachments() {
+    if (!el.attachPreview) return;
+    el.attachPreview.replaceChildren();
+    const list = state.attachments;
+    el.attachPreview.hidden = list.length === 0;
+    list.forEach((image, index) => {
+      const thumb = h('img', {
+        class: 'attach-thumb',
+        src: image.data_url,
+        alt: image.name || `첨부 사진 ${index + 1}`,
+        draggable: 'false',
+      });
+      const remove = h(
+        'button',
+        { class: 'attach-remove', type: 'button', 'aria-label': `사진 ${index + 1} 빼기`, title: '사진 빼기' },
+        '✕',
+      );
+      remove.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        removeAttachment(index);
+      });
+      el.attachPreview.append(h('div', { class: 'attach-item', dataset: { index: String(index) } }, thumb, remove));
+    });
+    if (el.plusButton) {
+      el.plusButton.classList.toggle('has-attach', list.length > 0);
+      if (list.length) el.plusButton.dataset.count = String(list.length);
+      else delete el.plusButton.dataset.count;
+    }
+  }
+
+  // ── 사진 라이트박스 ─────────────────────────────────────────────────
+  function openLightbox(images, index = 0) {
+    const list = normalizeStoredImages(images);
+    if (!list.length || !el.lightbox) return;
+    const safeIndex = Math.max(0, Math.min(list.length - 1, Number(index) || 0));
+    state.lightbox = { open: true, images: list, index: safeIndex };
+    el.lightbox.hidden = false;
+    renderLightbox();
+    document.body.classList.add('lightbox-open');
+    if (el.lightboxClose && typeof el.lightboxClose.focus === 'function') {
+      try {
+        el.lightboxClose.focus({ preventScroll: true });
+      } catch {
+        /* 무시 */
+      }
+    }
+  }
+
+  function renderLightbox() {
+    if (!el.lightbox || !state.lightbox.open) return;
+    const { images, index } = state.lightbox;
+    const current = images[index];
+    if (!current) return;
+    el.lightboxStage.replaceChildren(
+      h('img', { class: 'lightbox-img', src: current.data_url, alt: current.name || `첨부 사진 ${index + 1}` }),
+    );
+    if (el.lightboxCaption) {
+      el.lightboxCaption.textContent = images.length > 1 ? `${index + 1} / ${images.length}` : current.name || '';
+    }
+  }
+
+  function closeLightbox() {
+    if (!el.lightbox || el.lightbox.hidden) return;
+    el.lightbox.hidden = true;
+    state.lightbox = { open: false, images: [], index: 0 };
+    if (el.lightboxStage) el.lightboxStage.replaceChildren();
+    if (el.lightboxCaption) el.lightboxCaption.textContent = '';
+    document.body.classList.remove('lightbox-open');
   }
 
   function readJSON(key, fallback) {
@@ -765,6 +1044,8 @@
     closeSheet();
     closeDrawer();
     closePushPanel();
+    closeLightbox();
+    clearAttachments();
     document.body.classList.remove('in-app');
     removeSession();
     sessionStorage.removeItem(KEYS.hidden);
@@ -923,6 +1204,7 @@
     if (!el.sheetRoot) return;
     closeMention();
     closePushPanel();
+    updateAttachHint();
     el.sheetRoot.hidden = false;
     el.plusButton.setAttribute('aria-expanded', 'true');
   }
@@ -1163,6 +1445,7 @@
               meetingChip,
               canceled: item.status === 'canceled' && !isShared,
               cancelable: !isShared && item.status === 'pending',
+              images: item.images,
             }),
           );
           lastBubbleKey = key;
@@ -1177,6 +1460,7 @@
               canceled: item.status === 'canceled' && !isShared,
               cancelable: !isShared && item.status === 'pending',
               unread: isShared ? sharedUnread : unreadFor(item),
+              images: item.images,
             }),
           );
           lastBubbleKey = 'me';
@@ -1225,21 +1509,58 @@
     }
   }
 
+  // 말풍선에 붙는 사진 썸네일 그리드: 1장은 큰 사진 하나, 2~4장은 깔끔한 정사각 그리드.
+  function mediaGrid(images) {
+    const grid = h('div', { class: `msg-media count-${Math.min(images.length, MAX_IMAGES)}` });
+    images.forEach((image, index) => {
+      const img = h('img', {
+        class: 'msg-img',
+        src: image.data_url,
+        alt: image.name || `첨부 사진 ${index + 1}`,
+        loading: 'lazy',
+        decoding: 'async',
+        draggable: 'false',
+      });
+      const button = h(
+        'button',
+        {
+          class: 'msg-img-btn',
+          type: 'button',
+          'aria-label': `사진 ${index + 1} 크게 보기`,
+          title: '크게 보기',
+        },
+        img,
+      );
+      button.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        openLightbox(images, index);
+      });
+      grid.append(button);
+    });
+    return grid;
+  }
+
   function bubble(sideKey, text, item, speaker, opts = {}) {
     const side = opts.side === 'me' ? 'me' : 'ai';
     const keyClass = side === 'me' ? 'me' : speaker.key || 'ai';
     const rawText = text == null ? '' : String(text);
+    const images = opts.images ? normalizeStoredImages(opts.images) : [];
+    // 사진만 있고(text 없음 또는 서버가 채운 '(사진 N장)') 글 말풍선은 감춘다.
+    const photoOnly = images.length > 0 && (!rawText.trim() || IMAGE_PLACEHOLDER_RE.test(rawText.trim()));
     const foldKey = opts.foldKey || `${item.id}:q`;
-    const long = isLongText(rawText);
+    const long = !photoOnly && isLongText(rawText);
     let expanded = state.expanded.has(foldKey);
 
     const msg = h('div', { class: `msg ${side} ${keyClass}${opts.grouped ? ' grouped' : ''}` });
 
     const wrap = h('div', { class: `bubble-wrap${long && !expanded ? ' clamped' : ''}` });
-    const bubbleEl = h('div', { class: 'bubble' });
-    appendRichText(bubbleEl, rawText);
-    wrap.append(bubbleEl);
-
+    if (images.length) wrap.append(mediaGrid(images));
+    if (!photoOnly) {
+      const bubbleEl = h('div', { class: `bubble${side === 'me' && images.length ? ' has-media' : ''}` });
+      appendRichText(bubbleEl, rawText);
+      wrap.append(bubbleEl);
+    }
     const col = h('div', { class: 'msg-col' }, wrap);
     if (long) {
       const toggle = h(
@@ -1509,7 +1830,13 @@
   async function sendMessage() {
     if (!state.session || state.busy.room) return;
     const message = el.roomInput.value.trim();
-    if (!message) {
+    const images = state.attachments.map((image) => ({
+      name: image.name,
+      mime_type: image.mime_type,
+      data_url: image.data_url,
+    }));
+    // 텍스트 없이 사진만 있어도 보낼 수 있다.
+    if (!message && !images.length) {
       el.roomInput.focus();
       toast(state.mode === 'meeting' ? '회의 주제를 입력해 주세요.' : '메시지를 입력해 주세요.', 'error');
       return;
@@ -1525,6 +1852,7 @@
       source: meeting ? 'agent-room' : target === 'pickle' ? 'pickle' : 'web',
     };
     if (!meeting) body.target = target;
+    if (images.length) body.images = images;
 
     state.busy.room = true;
     setBusy(el.roomSend, true);
@@ -1533,6 +1861,7 @@
       el.roomInput.value = '';
       autoResize();
       closeMention();
+      clearAttachments();
       const created = Array.isArray(data.items) && data.items.length ? data.items : data.item ? [data.item] : [];
       for (const item of created) {
         if (!state.feed.some((existing) => existing.id === item.id)) state.feed.push(item);
@@ -2061,6 +2390,30 @@
       el.roomInput.focus();
     });
 
+    // 사진 첨부: 사진 선택(다중) · 카메라 촬영
+    if (el.photoPick) el.photoPick.addEventListener('click', () => el.photoInput && el.photoInput.click());
+    if (el.cameraPick) el.cameraPick.addEventListener('click', () => el.cameraInput && el.cameraInput.click());
+    const handlePhotoInput = async (input) => {
+      if (!input || !input.files || !input.files.length) return;
+      const files = Array.from(input.files);
+      try {
+        input.value = '';
+      } catch {
+        /* 무시 */
+      }
+      await addPhotoFiles(files);
+    };
+    if (el.photoInput) el.photoInput.addEventListener('change', () => void handlePhotoInput(el.photoInput));
+    if (el.cameraInput) el.cameraInput.addEventListener('change', () => void handlePhotoInput(el.cameraInput));
+
+    // 라이트박스: ✕ 버튼·배경 탭으로 닫기
+    if (el.lightboxClose) el.lightboxClose.addEventListener('click', closeLightbox);
+    if (el.lightbox) {
+      el.lightbox.addEventListener('click', (event) => {
+        if (event.target === el.lightbox || event.target === el.lightboxStage) closeLightbox();
+      });
+    }
+
     // 모드 · 턴 수 · 기본 대상
     el.modeSingle.addEventListener('click', () => setMode('single'));
     el.modeMeeting.addEventListener('click', () => setMode('meeting'));
@@ -2147,7 +2500,9 @@
     });
     document.addEventListener('keydown', (event) => {
       if (event.key !== 'Escape') return;
-      if (state.mention.open) {
+      if (el.lightbox && !el.lightbox.hidden) {
+        closeLightbox();
+      } else if (state.mention.open) {
         closeMention();
       } else if (el.sheetRoot && !el.sheetRoot.hidden) {
         closeSheet();
@@ -2240,6 +2595,12 @@
       fmtTime,
       fmtDayFull,
       dayKeyOf,
+      normalizeStoredImages,
+      targetDims,
+      compressImageFile,
+      MAX_IMAGES,
+      IMAGE_MAX_SIDE,
+      IMAGE_QUALITY,
       SPEAKERS,
       MENTIONS,
       getState: () => ({
@@ -2251,6 +2612,8 @@
         mode: state.mode,
         turns: state.turns,
         target: state.target,
+        attachmentCount: state.attachments.length,
+        lightboxOpen: state.lightbox.open,
         mention: { ...state.mention, items: state.mention.items.map((m) => m.name) },
         fastUntil: state.fastUntil,
         lastSync: state.lastSync,
