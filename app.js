@@ -33,6 +33,7 @@
 
   const SPEAKERS = {
     pickle: { key: 'pickle', label: '피클 AI', short: '피', typingLabel: '피클' },
+    muse: { key: 'muse', label: '메타 뮤즈', short: '뮤', typingLabel: '뮤즈' },
     web: { key: 'muse', label: '메타 뮤즈', short: '뮤', typingLabel: '뮤즈' },
     'agent-room': { key: 'muse', label: '메타 뮤즈', short: '뮤', typingLabel: '뮤즈' },
     // 제미나이는 2026-12-14 제외됐다. 브라우저에 남은 옛 기록(localStorage)을
@@ -378,7 +379,7 @@
 
   // 내가 보낸 지시(1회 질문 + 내가 시작한 회의의 첫 항목). AI가 직접 올린 글(author)은 제외.
   function isMineItem(item) {
-    if (item.author) return false;
+    if (authorSpeaker(item)) return false;
     if (!item.meeting_id) return true;
     return Number(item.turn_index) === 1;
   }
@@ -387,7 +388,7 @@
     const q = String(rawQuery || '').trim().toLowerCase();
     if (!q) return true;
     const speaker = speakerOf(item.source);
-    const author = item.author ? speakerOf(item.author) : null;
+    const author = authorSpeaker(item);
     const hay = [item.message, item.reply, item.topic, speaker.label, author ? author.label : '']
       .filter(Boolean)
       .join('\n')
@@ -535,6 +536,20 @@
   }
 
   const speakerOf = (source) => SPEAKERS[source] || SPEAKERS.web;
+
+  // 글쓴이(author) 판별 — source는 '답할 사람'이라 작성자와 다르다(사용자가 @피클에게 보낸 질문도 source=pickle).
+  // · author 없음(또는 "user"·"me") → 대시보드 사용자가 쓴 글(오른쪽 내 말풍선)
+  // · author "pickle" → 피클 AI가 직접 올린 글(왼쪽 '피클 AI' 말풍선)
+  // · author "muse"·"agent-room"(옛 값 "web" 포함) → 메타 뮤즈가 직접 올린 글(왼쪽 '메타 뮤즈' 말풍선)
+  // server: /api/muse-chat/send author="pickle"(v1.12.0) · /api/muse-chat/from-muse author="agent-room"(v1.9.0)
+  const USER_AUTHORS = new Set(['user', 'me', 'mason']);
+  function authorSpeaker(item) {
+    const raw = item && item.author != null ? String(item.author).trim().toLowerCase() : '';
+    if (!raw || USER_AUTHORS.has(raw)) return null;
+    if (raw === 'pickle') return SPEAKERS.pickle;
+    if (raw === 'muse' || raw === 'agent-room' || raw === 'web') return SPEAKERS.muse;
+    return speakerOf(raw);
+  }
 
   function fmtTime(iso) {
     const date = iso ? new Date(iso) : null;
@@ -1429,9 +1444,10 @@
         }, 0);
       }
       if (!continuation) {
-        // item.author가 있으면 그 AI가 직접 올린 글(예: 메타 뮤즈가 from-muse로 보낸 발제)이다.
-        // 사용자가 쓴 글이 아니므로 '나'가 아니라 그 발신자 이름·아바타로 그린다(server: v1.9.0).
-        const author = item.author ? speakerOf(item.author) : null;
+        // item.author가 있으면 그 AI가 직접 올린 글(예: 메타 뮤즈가 from-muse로 보낸 발제,
+        // 피클 AI가 /send author="pickle"로 올린 안건)이다.
+        // 사용자가 쓴 글이 아니므로 '나'가 아니라 그 발신자 이름·아바타로 그린다(server: v1.9.0 · v1.12.0).
+        const author = authorSpeaker(item);
         const questionText = stripMeetingHeader(item.message);
         const meetingChip = item.meeting_id ? `회의 ${item.turn_index}/${item.max_turns}` : null;
         if (author) {
@@ -2592,6 +2608,7 @@
       sharedQuestionIds,
       isMineItem,
       matchesQuery,
+      authorSpeaker,
       fmtTime,
       fmtDayFull,
       dayKeyOf,
