@@ -1,5 +1,5 @@
 /* ==========================================================================
-   AI 비서실 서비스 워커
+   Mason Talk 서비스 워커
    - 홈 화면 웹앱(PWA) 설치 조건을 채우고, 웹 푸시(iOS 16.4+ 홈 화면 앱)를 받는다.
    - 캐시는 하지 않는다(항상 서버의 최신 파일 사용).
    - 서버(Private)가 보내는 페이로드: { title, body, url, tag, source, item_id, meeting_id }
@@ -28,7 +28,7 @@ function readPayload(event) {
 
 self.addEventListener('push', (event) => {
   const data = readPayload(event);
-  const title = data.title || 'AI 비서실';
+  const title = data.title || 'Mason Talk';
   const options = {
     body: data.body || '새 답변이 도착했어요.',
     icon: 'icons/icon-192.png',

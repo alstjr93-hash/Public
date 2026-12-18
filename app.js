@@ -1,8 +1,10 @@
 /* ==========================================================================
-   AI 비서실 대시보드
+   Mason Talk 대시보드 (피클 × 메타 뮤즈)
+   - 카톡 단톡방 1화면: 100dvh 채팅방 + 상단 ≡ 드로어(검색·회의·규칙·계정) + 하단 입력바(+ 시트)
    - Google 로그인 게이트(GIS) · 세션 토큰은 localStorage에 영구 보관(창을 닫아도 유지)
-   - 비서실 지시: 25초 폴링, 화면에 띄우면 즉시 ack
-   - 에이전트 채팅방: 28초 피드 동기화, 3인 말풍선, 정리·되돌리기는 화면 상태만
+   - @뮤즈 · @피클 · @all 멘션 자동완성·자동 라우팅, **굵게**·자동 링크·긴 글 접기
+   - 전송 직후 60초간 4초 빠른 확인 → 평상시 28초 동기화(백그라운드 탭에서는 쉼)
+   - 대화 기록은 /api/agent-chat/feed (모든 대화), 답변 확인은 ack, 대기 취소는 cancel
    ========================================================================== */
 
 (() => {
@@ -13,18 +15,20 @@
 
   const KEYS = {
     session: 'aiOffice.session',
-    orders: 'aiOffice.orders',
-    tab: 'aiOffice.tab',
     mode: 'aiOffice.mode',
     turns: 'aiOffice.turns',
     target: 'aiOffice.target',
     hidden: 'aiOffice.hidden',
   };
 
-  const ORDER_POLL_MS = 25000;
   const FEED_POLL_MS = 28000;
+  const FAST_POLL_MS = 4000;
+  const FAST_WINDOW_MS = 60000;
   // 세션 만료가 이만큼 남으면 서버에 조용히 연장을 요청한다(30일 슬라이딩).
   const SESSION_REFRESH_MS = 7 * 24 * 60 * 60 * 1000;
+  // 긴 답변 접기 기준
+  const LONG_TEXT_CHARS = 350;
+  const LONG_TEXT_LINES = 10;
 
   const SPEAKERS = {
     pickle: { key: 'pickle', label: '피클 AI', short: '피' },
@@ -36,8 +40,8 @@
   };
 
   const TARGET_HINTS = {
-    web: '기획·카피·아이디어는 뮤즈, 실행·확인은 피클이 맡아요.',
-    pickle: '브라우저·메일·실행은 피클이 맡아요. 결과를 직접 확인해 옵니다.',
+    web: '기획·카피·아이디어는 뮤즈가 답해요.',
+    pickle: '브라우저·메일·실행은 피클이 직접 확인해 답해요.',
     both: '같은 질문을 뮤즈와 피클에게 함께 보내요. 답변은 각자 따로 와요.',
   };
 
@@ -51,18 +55,198 @@
   // 옛 화면이 저장해 둔 'all'(전체)·'gemini'는 둘 다·뮤즈로 읽는다.
   const normalizeTarget = (value) => (value === 'all' ? 'both' : value === 'gemini' ? 'web' : value);
 
+  const MENTIONS = [
+    { name: '뮤즈', target: 'web', label: '메타 뮤즈' },
+    { name: '피클', target: 'pickle', label: '피클 AI' },
+    { name: 'all', target: 'both', label: '모두에게' },
+  ];
+
+  // 한글 자판 입력 중간 상태(ㅍ, ㅁ …)도 걸리도록 호환용 자모를 초성(ᄑ …)으로 바꿔 비교한다.
+  const COMPAT_JAMO = 'ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ';
+  const CHOSEONG_JAMO = 'ᄀᄁᄂᄃᄄᄅᄆᄇᄈᄉᄊᄋᄌᄍᄎᄏᄐᄑᄒ';
+
   const timeFmt = new Intl.DateTimeFormat('ko-KR', {
-    hour: '2-digit',
+    hour: 'numeric',
     minute: '2-digit',
-    hour12: false,
+    hour12: true,
     timeZone: 'Asia/Seoul',
   });
   const dayFmt = new Intl.DateTimeFormat('ko-KR', {
+    year: 'numeric',
     month: 'long',
     day: 'numeric',
-    weekday: 'short',
+    weekday: 'long',
     timeZone: 'Asia/Seoul',
   });
+  const dayKeyFmt = new Intl.DateTimeFormat('en-CA', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    timeZone: 'Asia/Seoul',
+  });
+
+  // ── 멘션 · 텍스트 파싱 (순수 함수) ─────────────────────────────────────
+  // @뮤즈 / @피클 / @all (뒤에 영문·숫자가 붙은 @allstar 같은 건 제외)
+  const MENTION_RE = /@(뮤즈|피클|all)(?![A-Za-z0-9_])/g;
+
+  function findMentions(text) {
+    const found = new Set();
+    const re = new RegExp(MENTION_RE.source, 'gi');
+    let match;
+    while ((match = re.exec(String(text || '')))) found.add(match[1].toLowerCase());
+    return found;
+  }
+
+  // 1회 질문의 멘션 자동 라우팅:
+  //   @all 또는 (@뮤즈 + @피클) → both / @피클만 → pickle / @뮤즈만 → web / 멘션 없음 → null
+  function resolveMentionTarget(text) {
+    const found = findMentions(text);
+    if (!found.size) return null;
+    if (found.has('all') || (found.has('뮤즈') && found.has('피클'))) return 'both';
+    if (found.has('피클')) return 'pickle';
+    if (found.has('뮤즈')) return 'web';
+    return null;
+  }
+
+  // 자판 입력 중간(ㅍ → 피, ㅁ → 뮤)도 걸리도록 NFD(자모 분해) 기준으로 비교한다.
+  function normalizeMentionQuery(token) {
+    let q = String(token || '').trim().normalize('NFD').toLowerCase();
+    if (q.length === 1) {
+      const idx = COMPAT_JAMO.indexOf(q);
+      if (idx >= 0) q = CHOSEONG_JAMO[idx];
+    }
+    return q;
+  }
+
+  function mentionMatches(mention, token) {
+    const raw = String(token || '').trim();
+    if (!raw) return true;
+    const q = normalizeMentionQuery(raw);
+    const name = String(mention.name).normalize('NFD').toLowerCase();
+    const label = String(mention.label).normalize('NFD').toLowerCase();
+    return name.startsWith(q) || label.startsWith(q);
+  }
+
+  function isLongText(text) {
+    const value = String(text == null ? '' : text);
+    return value.length >= LONG_TEXT_CHARS || value.split('\n').length >= LONG_TEXT_LINES;
+  }
+
+  // URL 끝에 붙은 문장부호(.,;:!? 나 짝 없는 괄호)는 링크 밖으로 뺀다.
+  function splitTrailingUrl(raw) {
+    let url = String(raw || '');
+    let trail = '';
+    while (url.length) {
+      const ch = url[url.length - 1];
+      if ('.,;:!?'.includes(ch)) {
+        trail = ch + trail;
+        url = url.slice(0, -1);
+        continue;
+      }
+      if (ch === ')' && (url.match(/\(/g) || []).length < (url.match(/\)/g) || []).length) {
+        trail = ch + trail;
+        url = url.slice(0, -1);
+        continue;
+      }
+      if (ch === ']' || ch === '}') {
+        trail = ch + trail;
+        url = url.slice(0, -1);
+        continue;
+      }
+      break;
+    }
+    return { url, trail };
+  }
+
+  // 안전한 DOM 조립(textContent/createElement만 사용, innerHTML 없음):
+  //  **굵게** → <strong>, https://... → <a target="_blank" rel="noopener noreferrer">
+  const RICH_RE = /\*\*([^*\n]+?)\*\*|https?:\/\/[^\s<>"']+/g;
+
+  function appendRichText(container, rawText) {
+    const value = String(rawText == null ? '' : rawText);
+    let last = 0;
+    let match;
+    const re = new RegExp(RICH_RE.source, 'g');
+    while ((match = re.exec(value))) {
+      if (match.index > last) container.append(document.createTextNode(value.slice(last, match.index)));
+      if (match[1] !== undefined) {
+        const strong = document.createElement('strong');
+        strong.textContent = match[1];
+        container.append(strong);
+      } else {
+        const { url, trail } = splitTrailingUrl(match[0]);
+        if (/^https?:\/\/\S+$/i.test(url)) {
+          const link = document.createElement('a');
+          link.className = 'auto-link';
+          link.setAttribute('href', url);
+          link.setAttribute('target', '_blank');
+          link.setAttribute('rel', 'noopener noreferrer');
+          link.textContent = url;
+          container.append(link);
+        } else {
+          container.append(document.createTextNode(match[0]));
+        }
+        if (trail) container.append(document.createTextNode(trail));
+      }
+      last = match.index + match[0].length;
+    }
+    if (last < value.length) container.append(document.createTextNode(value.slice(last)));
+  }
+
+  function stripMeetingHeader(message) {
+    if (!message) return '';
+    const withoutHeader = String(message).replace(/^\[자동 회의 \d+\/\d+\]\s*/, '');
+    const cut = withoutHeader.indexOf('\n\n이전 의견(');
+    return (cut >= 0 ? withoutHeader.slice(0, cut) : withoutHeader).trim();
+  }
+
+  function sameQuestion(a, b) {
+    if (!a || !b || a.meeting_id || b.meeting_id) return false;
+    // 같은 질문을 같은 대상에게 두 번 보낸 경우까지 묶지 않도록 서로 다른 대상일 때만 공유로 본다.
+    if (a.source === b.source) return false;
+    if (stripMeetingHeader(a.message) !== stripMeetingHeader(b.message)) return false;
+    const gap = Math.abs(new Date(a.created_at || 0).getTime() - new Date(b.created_at || 0).getTime());
+    return gap < 5000;
+  }
+
+  function sharedQuestionIds(items) {
+    const shared = new Set();
+    for (let index = 0; index < items.length; index += 1) {
+      const next = items[index + 1];
+      if (sameQuestion(items[index], next)) {
+        shared.add(items[index].id);
+        shared.add(next.id);
+      }
+    }
+    return shared;
+  }
+
+  // 내가 보낸 지시(1회 질문 + 내가 시작한 회의의 첫 항목). AI가 직접 올린 글(author)은 제외.
+  function isMineItem(item) {
+    if (item.author) return false;
+    if (!item.meeting_id) return true;
+    return Number(item.turn_index) === 1;
+  }
+
+  function matchesQuery(item, rawQuery) {
+    const q = String(rawQuery || '').trim().toLowerCase();
+    if (!q) return true;
+    const speaker = speakerOf(item.source);
+    const author = item.author ? speakerOf(item.author) : null;
+    const hay = [item.message, item.reply, item.topic, speaker.label, author ? author.label : '']
+      .filter(Boolean)
+      .join('\n')
+      .toLowerCase();
+    return hay.includes(q);
+  }
+
+  function activeMeetingIds(items) {
+    const set = new Set();
+    for (const item of items) {
+      if (item.meeting_id && item.status === 'pending') set.add(item.meeting_id);
+    }
+    return set;
+  }
 
   // ── DOM ────────────────────────────────────────────────────────────────
   const $ = (id) => document.getElementById(id);
@@ -76,12 +260,47 @@
       googleSlot: $('google-button'),
       loginHint: $('login-hint'),
       configWarning: $('config-warning'),
-      tabs: document.querySelector('.tabs'),
-      tabOrders: $('tab-orders'),
-      tabRoom: $('tab-room'),
-      panelOrders: $('panel-orders'),
-      panelRoom: $('panel-room'),
       userChip: $('user-chip'),
+      drawerOpen: $('drawer-open'),
+      drawerRoot: $('drawer'),
+      drawerBackdrop: $('drawer-backdrop'),
+      drawerClose: $('drawer-close'),
+      drawerBody: document.querySelector('.drawer-body'),
+      searchButton: $('search-button'),
+      roomSearch: $('room-search'),
+      filterChips: Array.from(document.querySelectorAll('.filter-chip')),
+      filterBar: $('filter-bar'),
+      filterSummary: $('filter-summary'),
+      filterReset: $('filter-reset'),
+      meetingNotice: $('meeting-notice'),
+      meetingNoticeBtn: $('meeting-notice-btn'),
+      meetingNoticeText: $('meeting-notice-text'),
+      roomStatus: $('room-status'),
+      roomPanel: $('room-panel'),
+      roomMessages: $('room-messages'),
+      roomEmpty: $('room-empty'),
+      roomInput: $('room-input'),
+      roomSend: $('room-send'),
+      roomHint: $('room-hint'),
+      roomClear: $('room-clear'),
+      roomUndo: $('room-undo'),
+      plusButton: $('plus-button'),
+      sheetRoot: $('plus-sheet'),
+      sheetBackdrop: $('plus-backdrop'),
+      sheetClose: $('plus-close'),
+      sheetDone: $('plus-done'),
+      modeSingle: $('mode-single'),
+      modeMeeting: $('mode-meeting'),
+      turnSection: $('turn-section'),
+      turnPills: $('turn-pills'),
+      pills: Array.from(document.querySelectorAll('.pill')),
+      targetSection: $('target-section'),
+      roomTargetRow: $('room-target'),
+      roomTargets: Array.from(document.querySelectorAll('.rtarget')),
+      targetHint: $('target-hint'),
+      meetingCard: $('meeting-card'),
+      mentionPopup: $('mention-popup'),
+      mentionButtons: Array.from(document.querySelectorAll('.mention-option')),
       logout: $('logout-button'),
       pushToggle: $('push-toggle'),
       pushIcon: $('push-icon'),
@@ -93,29 +312,6 @@
       pushEnable: $('push-enable'),
       pushTest: $('push-test'),
       pushDisable: $('push-disable'),
-      orderForm: $('order-form'),
-      orderInput: $('order-input'),
-      orderSend: $('order-send'),
-      orderList: $('order-list'),
-      orderEmpty: $('order-empty'),
-      targetLabel: $('target-label'),
-      targetHint: $('target-hint'),
-      segments: Array.from(document.querySelectorAll('.seg')),
-      roomTargets: Array.from(document.querySelectorAll('.rtarget')),
-      roomTargetRow: $('room-target'),
-      roomStatus: $('room-status'),
-      roomMessages: $('room-messages'),
-      roomEmpty: $('room-empty'),
-      roomInput: $('room-input'),
-      roomSend: $('room-send'),
-      roomHint: $('room-hint'),
-      roomClear: $('room-clear'),
-      roomUndo: $('room-undo'),
-      modeSingle: $('mode-single'),
-      modeMeeting: $('mode-meeting'),
-      turnPills: $('turn-pills'),
-      pills: Array.from(document.querySelectorAll('.pill')),
-      meetingCard: $('meeting-card'),
       toast: $('toast'),
     };
   }
@@ -123,17 +319,21 @@
   // ── 상태 ───────────────────────────────────────────────────────────────
   const state = {
     session: null,
-    tab: 'orders',
     target: 'web',
     mode: 'single',
     turns: 4,
-    orders: [],
     feed: [],
     hidden: new Set(),
-    gis: false,
+    expanded: new Set(),
+    filter: 'all', // all | meeting | mine
+    query: '',
     forceScroll: true,
+    fastUntil: 0,
+    lastSync: 0,
+    mention: { open: false, items: [], index: 0, at: 0, end: 0 },
+    gis: false,
     push: { supported: true, reason: '', permission: 'default', subscribed: false, endpoint: '', busy: false },
-    busy: { order: false, room: false, orders: false, feed: false, cancel: new Set() },
+    busy: { room: false, feed: false, cancel: new Set() },
   };
 
   // ── 유틸 ───────────────────────────────────────────────────────────────
@@ -174,16 +374,14 @@
     return timeFmt.format(date);
   }
 
-  function fmtDay(iso) {
+  function fmtDayFull(iso) {
     const date = new Date(iso);
     return Number.isNaN(date.getTime()) ? '' : dayFmt.format(date);
   }
 
-  function stripMeetingHeader(message) {
-    if (!message) return '';
-    const withoutHeader = message.replace(/^\[자동 회의 \d+\/\d+\]\s*/, '');
-    const cut = withoutHeader.indexOf('\n\n이전 의견(');
-    return (cut >= 0 ? withoutHeader.slice(0, cut) : withoutHeader).trim();
+  function dayKeyOf(iso) {
+    const date = new Date(iso);
+    return Number.isNaN(date.getTime()) ? '' : dayKeyFmt.format(date);
   }
 
   function readJSON(key, fallback) {
@@ -206,7 +404,6 @@
   // ── 세션 저장소 ────────────────────────────────────────────────────────
   // 세션 토큰만 localStorage에 둔다. 사파리·홈 화면 웹앱(PWA)을 완전히 닫았다
   // 열어도 남아 있어서 구글 로그인을 다시 하지 않는다(서버 토큰 유효기간 30일).
-  // localStorage를 막아 둔 브라우저(시크릿 모드 등)에서는 예전처럼 탭 수명으로 동작한다.
   let sessionStoreCache = null;
 
   function sessionStore() {
@@ -363,7 +560,6 @@
       removeSession();
       return null;
     }
-    // sessionStorage에만 있던 세션이면 localStorage로 옮겨 다음에도 유지한다.
     if (fromLegacy) saveSession(saved);
     return saved;
   }
@@ -393,7 +589,6 @@
   }
 
   // 만료가 가까우면 서버에 같은 계정으로 토큰을 다시 발급받는다.
-  // 30일 안에 한 번이라도 앱을 열면 로그인 화면을 다시 보지 않는다.
   async function refreshSessionIfNeeded() {
     const session = state.session;
     if (!session?.token || !session.exp) return;
@@ -416,12 +611,19 @@
 
   function logout(message = '') {
     state.session = null;
-    state.orders = [];
     state.feed = [];
     state.hidden.clear();
+    state.expanded.clear();
     state.busy.cancel.clear();
+    state.fastUntil = 0;
+    state.lastSync = 0;
+    state.forceScroll = true;
+    closeMention();
+    closeSheet();
+    closeDrawer();
+    closePushPanel();
+    document.body.classList.remove('in-app');
     removeSession();
-    sessionStorage.removeItem(KEYS.orders);
     sessionStorage.removeItem(KEYS.hidden);
     if (window.google?.accounts?.id) {
       try {
@@ -518,6 +720,7 @@
   function showLogin(message = '') {
     el.appView.hidden = true;
     el.loginView.hidden = false;
+    document.body.classList.remove('in-app');
     const ready = configReady();
     el.configWarning.hidden = ready;
     el.googleSlot.hidden = !ready;
@@ -525,13 +728,23 @@
     if (ready) initGoogle();
   }
 
-  // ── 앱 진입 / 탭 ───────────────────────────────────────────────────────
+  // ── 앱 진입 ────────────────────────────────────────────────────────────
   function enterApp() {
     el.loginView.hidden = true;
     el.appView.hidden = false;
+    document.body.classList.add('in-app');
     el.userChip.textContent = state.session?.email || '';
     el.userChip.title = state.session?.email || '';
-    setTab(state.tab, { refresh: true });
+    closeDrawer();
+    closeSheet();
+    closeMention();
+    closePushPanel();
+    state.forceScroll = true;
+    state.fastUntil = 0;
+    state.lastSync = 0;
+    renderRoom();
+    autoResize();
+    void syncRoom();
     startPolling();
     // 만료가 가까운 세션이면 뒤에서 조용히 연장한다(화면을 막지 않는다).
     void refreshSessionIfNeeded();
@@ -539,172 +752,595 @@
     void syncPush();
   }
 
-  function setTab(name, { refresh = false } = {}) {
-    state.tab = name === 'room' ? 'room' : 'orders';
-    const isRoom = state.tab === 'room';
-    el.tabs.style.setProperty('--tab', isRoom ? '1' : '0');
-    el.tabOrders.classList.toggle('active', !isRoom);
-    el.tabRoom.classList.toggle('active', isRoom);
-    el.tabOrders.setAttribute('aria-selected', String(!isRoom));
-    el.tabRoom.setAttribute('aria-selected', String(isRoom));
-    el.panelOrders.hidden = isRoom;
-    el.panelRoom.hidden = !isRoom;
-    sessionStorage.setItem(KEYS.tab, state.tab);
-    if (refresh && state.session) {
-      if (isRoom) syncRoom();
-      else syncOrders();
+  // ── 드로어(≡) · 시트(+) · 멘션 팝업 ─────────────────────────────────────
+  function openDrawer({ focusSearch = false } = {}) {
+    if (!el.drawerRoot) return;
+    closeMention();
+    closeSheet();
+    closePushPanel();
+    el.drawerRoot.hidden = false;
+    el.drawerOpen.setAttribute('aria-expanded', 'true');
+    if (focusSearch && el.roomSearch) {
+      requestAnimationFrame(() => {
+        el.roomSearch.focus();
+        el.roomSearch.select();
+      });
+    } else if (el.drawerClose) {
+      requestAnimationFrame(() => el.drawerClose.focus({ preventScroll: true }));
     }
-    if (isRoom) {
+  }
+
+  function closeDrawer() {
+    if (!el.drawerRoot || el.drawerRoot.hidden) return;
+    el.drawerRoot.hidden = true;
+    el.drawerOpen.setAttribute('aria-expanded', 'false');
+  }
+
+  function openSheet() {
+    if (!el.sheetRoot) return;
+    closeMention();
+    closePushPanel();
+    el.sheetRoot.hidden = false;
+    el.plusButton.setAttribute('aria-expanded', 'true');
+  }
+
+  function closeSheet() {
+    if (!el.sheetRoot || el.sheetRoot.hidden) return;
+    el.sheetRoot.hidden = true;
+    el.plusButton.setAttribute('aria-expanded', 'false');
+  }
+
+  function toggleSheet() {
+    if (!el.sheetRoot) return;
+    if (el.sheetRoot.hidden) openSheet();
+    else closeSheet();
+  }
+
+  function updateMentionPopup() {
+    const input = el.roomInput;
+    if (!input || document.activeElement !== input) return closeMention();
+    const caret = input.selectionStart ?? input.value.length;
+    if (caret !== input.selectionEnd) return closeMention();
+    const before = input.value.slice(0, caret);
+    const at = before.lastIndexOf('@');
+    if (at < 0) return closeMention();
+    const token = before.slice(at + 1);
+    if (token.includes('@') || /\s/.test(token) || token.length > 12) return closeMention();
+    const items = MENTIONS.filter((mention) => mentionMatches(mention, token));
+    if (!items.length) return closeMention();
+    const prevName = state.mention.open ? state.mention.items[state.mention.index]?.name : null;
+    const keep = prevName ? items.findIndex((mention) => mention.name === prevName) : -1;
+    state.mention = { open: true, items, index: keep >= 0 ? keep : 0, at, end: caret };
+    renderMentionPopup();
+    return undefined;
+  }
+
+  function renderMentionPopup() {
+    if (!el.mentionPopup) return;
+    if (!state.mention.open) {
+      el.mentionPopup.hidden = true;
+      return;
+    }
+    const active = state.mention.items[state.mention.index];
+    for (const button of el.mentionButtons) {
+      const name = button.dataset.mention;
+      const visible = state.mention.items.some((mention) => mention.name === name);
+      button.hidden = !visible;
+      const isActive = visible && active && active.name === name;
+      button.classList.toggle('active', isActive);
+      button.setAttribute('aria-selected', String(isActive));
+    }
+    el.mentionPopup.hidden = false;
+  }
+
+  function closeMention() {
+    if (!state.mention.open) {
+      if (el.mentionPopup) el.mentionPopup.hidden = true;
+      return;
+    }
+    state.mention = { open: false, items: [], index: 0, at: 0, end: 0 };
+    if (el.mentionPopup) el.mentionPopup.hidden = true;
+    for (const button of el.mentionButtons || []) {
+      button.classList.remove('active');
+      button.setAttribute('aria-selected', 'false');
+    }
+  }
+
+  function insertMention(mention) {
+    if (!mention || !state.mention.open) return;
+    const { at, end } = state.mention;
+    const value = el.roomInput.value;
+    const after = value.slice(end);
+    const tail = /^\s/.test(after) ? '' : ' ';
+    const insertion = `@${mention.name}${tail}`;
+    el.roomInput.value = value.slice(0, at) + insertion + after;
+    const caret = at + insertion.length;
+    try {
+      el.roomInput.setSelectionRange(caret, caret);
+    } catch {
+      /* 선택 범위 지정을 못 해도 삽입은 된다 */
+    }
+    closeMention();
+    autoResize();
+    el.roomInput.focus();
+  }
+
+  function autoResize() {
+    const input = el.roomInput;
+    if (!input) return;
+    const min = 40;
+    const max = 132;
+    input.style.height = 'auto';
+    const raw = input.scrollHeight || 0;
+    const next = Math.min(Math.max(raw, min), max);
+    input.style.height = `${next}px`;
+    input.style.overflowY = raw > max ? 'auto' : 'hidden';
+  }
+
+  // ── 검색 · 필터 ────────────────────────────────────────────────────────
+  function setFilter(filter) {
+    state.filter = ['all', 'meeting', 'mine'].includes(filter) ? filter : 'all';
+    for (const chip of el.filterChips) {
+      const active = chip.dataset.filter === state.filter;
+      chip.classList.toggle('active', active);
+      chip.setAttribute('aria-pressed', String(active));
+    }
+    state.forceScroll = true;
+    renderRoom();
+  }
+
+  function resetFilters() {
+    state.query = '';
+    state.filter = 'all';
+    if (el.roomSearch) el.roomSearch.value = '';
+    for (const chip of el.filterChips) {
+      const active = chip.dataset.filter === 'all';
+      chip.classList.toggle('active', active);
+      chip.setAttribute('aria-pressed', String(active));
+    }
+    state.forceScroll = true;
+    renderRoom();
+  }
+
+  function updateFilterBar(count) {
+    const query = state.query.trim();
+    const active = state.filter !== 'all' || Boolean(query);
+    el.filterBar.hidden = !active;
+    if (!active) return;
+    const parts = [];
+    if (query) parts.push(`“${query}”`);
+    if (state.filter === 'meeting') parts.push('진행 중 회의');
+    if (state.filter === 'mine') parts.push('내 지시');
+    el.filterSummary.textContent = `${parts.join(' · ')} · ${count}건`;
+  }
+
+  function visibleFeed() {
+    const base = state.feed.filter((item) => !state.hidden.has(item.id));
+    const shared = sharedQuestionIds(base);
+    const meetings = activeMeetingIds(base);
+    const query = state.query.trim().toLowerCase();
+    const items = base.filter((item) => {
+      if (state.filter === 'meeting' && (!item.meeting_id || !meetings.has(item.meeting_id))) return false;
+      if (state.filter === 'mine' && !isMineItem(item)) return false;
+      if (query && !matchesQuery(item, query)) return false;
+      return true;
+    });
+    return { items, shared, meetings };
+  }
+
+  // ── 채팅방 렌더링 ──────────────────────────────────────────────────────
+  function updateEmptyText() {
+    const textEl = $('room-empty-text');
+    if (!textEl) return;
+    const hasVisible = state.feed.some((item) => !state.hidden.has(item.id));
+    if (state.feed.length && !hasVisible) {
+      textEl.textContent = '화면을 정리했어요.\n메뉴(≡) 안의 되돌리기로 복구할 수 있어요.';
+    } else if (state.filter !== 'all' || state.query.trim()) {
+      textEl.textContent = '조건에 맞는 대화가 없어요.\n검색어나 필터를 바꿔 보세요.';
+    } else {
+      textEl.textContent = '아직 대화가 없어요.\n아래에 메시지를 보내거나 + 로 자동 회의를 시작해 보세요.';
+    }
+  }
+
+  function updateUndo() {
+    if (el.roomUndo) el.roomUndo.disabled = state.hidden.size === 0;
+  }
+
+  function renderRoom() {
+    const { items, shared } = visibleFeed();
+    const nearBottom =
+      el.roomMessages.scrollHeight - el.roomMessages.scrollTop - el.roomMessages.clientHeight < 140;
+    el.roomMessages.replaceChildren();
+    const empty = items.length === 0;
+    el.roomEmpty.hidden = !empty;
+    el.roomMessages.hidden = empty;
+    updateEmptyText();
+    updateFilterBar(items.length);
+
+    let lastDay = '';
+    let lastBubbleKey = null;
+
+    for (let index = 0; index < items.length; index += 1) {
+      const item = items[index];
+      const dayKey = dayKeyOf(item.created_at);
+      if (dayKey && dayKey !== lastDay) {
+        el.roomMessages.append(h('div', { class: 'day-divider' }, fmtDayFull(item.created_at)));
+        lastDay = dayKey;
+        lastBubbleKey = null;
+      }
+
+      // 자동 회의 2턴 이후: 중계 배지 + 도착한 답변 말풍선
+      if (item.meeting_id && Number(item.turn_index) >= 2) {
+        el.roomMessages.append(relayBadge(item));
+        lastBubbleKey = null;
+        if (item.status === 'done' && item.reply) {
+          const speaker = speakerOf(item.source);
+          el.roomMessages.append(
+            bubble(speaker.key, item.reply, item, speaker, {
+              side: 'ai',
+              timeIso: item.replied_at || item.created_at,
+              foldKey: `${item.id}:r`,
+              grouped: false,
+            }),
+          );
+          lastBubbleKey = `ai:${speaker.key}`;
+        }
+        continue;
+      }
+
+      // 같은 질문을 둘 다에게 보낸 경우: 질문은 한 번만 그리고, 대상별 대기·답변을 아래에 붙인다.
+      const prev = items[index - 1];
+      const isShared = shared.has(item.id);
+      const continuation = Boolean(isShared && prev && shared.has(prev.id) && sameQuestion(prev, item));
+      if (!continuation) {
+        // item.author가 있으면 그 AI가 직접 올린 글(예: 메타 뮤즈가 from-muse로 보낸 발제)이다.
+        // 사용자가 쓴 글이 아니므로 '나'가 아니라 그 발신자 이름·아바타로 그린다(server: v1.9.0).
+        const author = item.author ? speakerOf(item.author) : null;
+        const questionText = stripMeetingHeader(item.message);
+        const meetingChip = item.meeting_id ? `회의 ${item.turn_index}/${item.max_turns}` : null;
+        if (author) {
+          const key = `ai:${author.key}`;
+          el.roomMessages.append(
+            bubble(author.key, questionText, item, author, {
+              side: 'ai',
+              timeIso: item.created_at,
+              foldKey: `${item.id}:q`,
+              grouped: lastBubbleKey === key,
+              meetingChip,
+              canceled: item.status === 'canceled' && !isShared,
+              cancelable: !isShared && item.status === 'pending',
+            }),
+          );
+          lastBubbleKey = key;
+        } else {
+          el.roomMessages.append(
+            bubble('me', questionText, item, { key: 'me', label: '나', short: '나' }, {
+              side: 'me',
+              timeIso: item.created_at,
+              foldKey: `${item.id}:q`,
+              grouped: lastBubbleKey === 'me',
+              meetingChip,
+              canceled: item.status === 'canceled' && !isShared,
+              cancelable: !isShared && item.status === 'pending',
+            }),
+          );
+          lastBubbleKey = 'me';
+        }
+      }
+
+      if (isShared && item.status !== 'done') {
+        el.roomMessages.append(targetPendingRow(item));
+        lastBubbleKey = null;
+      }
+      if (item.status === 'done' && item.reply) {
+        const speaker = speakerOf(item.source);
+        const key = `ai:${speaker.key}`;
+        el.roomMessages.append(
+          bubble(speaker.key, item.reply, item, speaker, {
+            side: 'ai',
+            timeIso: item.replied_at || item.created_at,
+            foldKey: `${item.id}:r`,
+            grouped: lastBubbleKey === key,
+          }),
+        );
+        lastBubbleKey = key;
+      }
+    }
+
+    updateRoomStatus();
+    updateMeetingCard();
+    updateMeetingNotice();
+    updateUndo();
+
+    if (state.forceScroll || nearBottom) {
+      state.forceScroll = false;
       requestAnimationFrame(() => {
         el.roomMessages.scrollTop = el.roomMessages.scrollHeight;
       });
     }
   }
 
-  // ── 비서실 지시 ────────────────────────────────────────────────────────
-  function persistOrders() {
-    state.orders.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
-    state.orders = state.orders.slice(0, 40);
-    writeJSON(KEYS.orders, state.orders);
-  }
+  function bubble(sideKey, text, item, speaker, opts = {}) {
+    const side = opts.side === 'me' ? 'me' : 'ai';
+    const keyClass = side === 'me' ? 'me' : speaker.key || 'ai';
+    const rawText = text == null ? '' : String(text);
+    const foldKey = opts.foldKey || `${item.id}:q`;
+    const long = isLongText(rawText);
+    let expanded = state.expanded.has(foldKey);
 
-  function renderOrders() {
-    const items = [...state.orders].sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
-    el.orderList.replaceChildren();
-    el.orderEmpty.hidden = items.length > 0;
-    for (const item of items) {
-      const speaker = speakerOf(item.source);
-      const canceled = item.status === 'canceled';
-      const done = item.status === 'done' && item.reply;
-      const statusClass = canceled ? ' canceled' : done ? ' done' : '';
-      const statusLabel = canceled ? '🚫 취소됨' : done ? '답변 완료' : '답변 대기';
-      // 내가 보낸 지시가 아니라 뮤즈가 직접 올린 글(author)이면 카드에 발신자를 표시한다.
-      const author = item.author ? speakerOf(item.author) : null;
-      const top = h(
-        'div',
-        { class: 'order-top' },
-        author ? h('span', { class: `target-chip ${author.key}` }, `${author.label} 발신`) : null,
-        h('span', { class: `target-chip ${speaker.key}` }, speaker.label),
-        h('span', { class: `status-chip${statusClass}` }, statusLabel),
-        h('span', { class: 'order-time' }, fmtTime(item.created_at)),
+    const msg = h('div', { class: `msg ${side} ${keyClass}${opts.grouped ? ' grouped' : ''}` });
+
+    const wrap = h('div', { class: `bubble-wrap${long && !expanded ? ' clamped' : ''}` });
+    const bubbleEl = h('div', { class: 'bubble' });
+    appendRichText(bubbleEl, rawText);
+    wrap.append(bubbleEl);
+
+    const col = h('div', { class: 'msg-col' }, wrap);
+    if (long) {
+      const toggle = h(
+        'button',
+        { class: 'fold-toggle', type: 'button', 'aria-expanded': String(expanded) },
+        expanded ? '접기 ▴' : '전체보기 ▾',
       );
-      const card = h('li', { class: 'order' }, top, h('p', { class: 'order-q' }, item.message || ''));
-      if (done) {
-        card.append(
-          h(
-            'div',
-            { class: 'order-a' },
-            h('span', { class: `avatar sm ${speaker.key}`, 'aria-hidden': 'true' }, speaker.short),
-            h('p', {}, String(item.reply)),
-          ),
-        );
-      } else if (canceled) {
-        card.append(h('div', { class: 'order-foot' }, h('span', { class: 'waiting canceled' }, '답변을 기다리지 않아요')));
-      } else {
-        card.append(
-          h(
-            'div',
-            { class: 'order-foot' },
-            h('span', { class: 'waiting' }, `${speaker.label} 답변을 기다리는 중`),
-            cancelButton(item),
-          ),
-        );
-      }
-      el.orderList.append(card);
+      toggle.addEventListener('click', () => {
+        if (state.expanded.has(foldKey)) state.expanded.delete(foldKey);
+        else state.expanded.add(foldKey);
+        expanded = state.expanded.has(foldKey);
+        wrap.classList.toggle('clamped', !expanded);
+        toggle.textContent = expanded ? '접기 ▴' : '전체보기 ▾';
+        toggle.setAttribute('aria-expanded', String(expanded));
+      });
+      col.append(toggle);
+    }
+
+    const meta = h('div', { class: 'msg-side' });
+    if (opts.meetingChip) meta.append(h('span', { class: 'turn-chip' }, opts.meetingChip));
+    if (opts.canceled) meta.append(h('span', { class: 'turn-chip canceled' }, '🚫 취소됨'));
+    const timeText = fmtTime(opts.timeIso);
+    if (timeText) meta.append(h('time', { class: 'msg-time', datetime: opts.timeIso }, timeText));
+    if (opts.cancelable) meta.append(cancelButton(item));
+
+    const row = h('div', { class: 'msg-row' });
+    if (side === 'me') {
+      row.append(meta, col);
+      msg.append(h('div', { class: 'msg-body' }, row));
+    } else {
+      msg.append(h('span', { class: `avatar ${keyClass}`, 'aria-hidden': 'true' }, speaker.short || 'AI'));
+      const name = opts.grouped ? null : h('div', { class: 'msg-name' }, speaker.label || 'AI');
+      row.append(col, meta);
+      msg.append(h('div', { class: 'msg-body' }, name, row));
+    }
+    return msg;
+  }
+
+  function relayBadge(item) {
+    const speaker = speakerOf(item.source);
+    const canceled = item.status === 'canceled';
+    const pending = item.status === 'pending';
+    const label = canceled
+      ? `🚫 회의 ${item.turn_index}/${item.max_turns} · 취소됨`
+      : pending
+        ? `🤝 회의 ${item.turn_index}/${item.max_turns} · ${speaker.label}에게 전달 중`
+        : `🤝 회의 ${item.turn_index}/${item.max_turns} · ${speaker.label} 답변 도착`;
+    const badge = h(
+      'div',
+      { class: `relay-badge${canceled ? ' canceled' : pending ? '' : ' done'}` },
+      label,
+    );
+    if (!pending) return badge;
+    return h('div', { class: 'relay-row' }, badge, cancelButton(item));
+  }
+
+  function targetPendingRow(item) {
+    const speaker = speakerOf(item.source);
+    const canceled = item.status === 'canceled';
+    const label = canceled ? `🚫 ${speaker.label} · 보내지 않았어요` : `⏳ ${speaker.label} 답변 대기`;
+    const badge = h('div', { class: `target-badge ${speaker.key}${canceled ? ' canceled' : ''}` }, label);
+    if (canceled) return h('div', { class: 'target-row' }, badge);
+    return h('div', { class: 'target-row' }, badge, cancelButton(item));
+  }
+
+  function updateRoomStatus() {
+    const pending = state.feed.filter((item) => item.status === 'pending');
+    if (pending.length) {
+      const labels = [...new Set(pending.map((item) => speakerOf(item.source).label))];
+      const extra = pending.length > 1 ? ` 외 ${pending.length - 1}건` : '';
+      el.roomStatus.textContent = `다음 답변을 기다려요 · ${labels.join(', ')}${extra}`;
+      el.roomStatus.className = 'room-status waiting';
+    } else if (state.feed.some((item) => item.status === 'done')) {
+      el.roomStatus.textContent = '모든 답변이 도착했어요';
+      el.roomStatus.className = 'room-status done';
+    } else if (state.feed.some((item) => item.status === 'canceled')) {
+      el.roomStatus.textContent = '대기 중이던 메시지를 취소했어요';
+      el.roomStatus.className = 'room-status canceled';
+    } else if (state.feed.length) {
+      el.roomStatus.textContent = '모든 답변이 도착했어요';
+      el.roomStatus.className = 'room-status done';
+    } else {
+      el.roomStatus.textContent = '메시지를 보내면 대화가 시작돼요';
+      el.roomStatus.className = 'room-status';
     }
   }
 
-  async function syncOrders() {
-    if (!state.session || state.busy.orders) return;
-    state.busy.orders = true;
-    try {
-      // 피드는 pending·done·canceled를 모두 내려주므로 취소 상태까지 한 번에 맞춘다.
-      const data = await api('/api/agent-chat/feed?limit=200');
-      const items = (data.items || []).filter((item) => !item.meeting_id);
-      if (!items.length) {
-        renderOrders();
-        return;
-      }
-      let changed = false;
-      for (const item of items) {
-        const existing = state.orders.find((order) => order.id === item.id);
-        if (!existing) {
-          state.orders.push(item);
-          changed = true;
-        } else if (existing.status !== item.status || existing.reply !== item.reply || existing.acked !== item.acked) {
-          Object.assign(existing, item);
-          changed = true;
-        }
-      }
-      if (changed) persistOrders();
-      renderOrders(); // 화면에 먼저 띄우고
-      const ids = items.filter((item) => item.status === 'done' && !item.acked).map((item) => item.id);
-      if (!ids.length) return;
-      const acked = await api('/api/muse-chat/ack', { method: 'POST', body: { ids } }); // 바로 확인 처리
-      const done = new Set(acked.acked || []);
-      for (const order of state.orders) if (done.has(order.id)) order.acked = true;
-      persistOrders();
-    } catch (error) {
-      if (error.kind !== 'unauthorized') console.warn('[orders] 동기화 실패', error.message);
-    } finally {
-      state.busy.orders = false;
-    }
-  }
-
-  async function sendOrder(event) {
-    event.preventDefault();
-    if (!state.session || state.busy.order) return;
-    const message = el.orderInput.value.trim();
-    if (!message) {
-      el.orderInput.focus();
-      toast('질문을 입력해 주세요.', 'error');
+  function updateMeetingNotice() {
+    if (!el.meetingNotice) return;
+    const pendings = state.feed.filter((item) => item.meeting_id && item.status === 'pending');
+    if (!pendings.length) {
+      el.meetingNotice.hidden = true;
       return;
     }
-    state.busy.order = true;
-    setBusy(el.orderSend, true);
+    const pending = pendings[pendings.length - 1];
+    const group = state.feed.filter((item) => item.meeting_id === pending.meeting_id);
+    const topic = (group[0] && (group[0].topic || stripMeetingHeader(group[0].message))) || '';
+    const speaker = speakerOf(pending.source);
+    const maxTurns = pending.max_turns || (group[0] && group[0].max_turns) || pending.turn_index || 1;
+    el.meetingNoticeText.textContent =
+      `회의 ${pending.turn_index}/${maxTurns}턴 · ${speaker.label} 답변 대기` + (topic ? ` — ${topic}` : '');
+    el.meetingNotice.hidden = false;
+  }
+
+  function updateMeetingCard() {
+    if (!el.meetingCard) return;
+    const meetings = state.feed.filter((item) => item.meeting_id);
+    if (!meetings.length) {
+      el.meetingCard.replaceChildren(h('p', { class: 'muted' }, '진행 중인 회의가 없어요'));
+      return;
+    }
+    // 진행 중인 회의가 있으면 그것을, 없으면 가장 최근 회의를 보여 준다.
+    const pendingItem = meetings.find((item) => item.status === 'pending');
+    const latestId = pendingItem ? pendingItem.meeting_id : meetings[meetings.length - 1].meeting_id;
+    const group = meetings.filter((item) => item.meeting_id === latestId);
+    const pending = group.find((item) => item.status === 'pending');
+    const canceled = group.some((item) => item.status === 'canceled');
+    const maxTurns = Number(group[0].max_turns || group.length);
+    const currentTurn = pending ? Number(pending.turn_index) : Number(group[group.length - 1].turn_index || maxTurns);
+    const totalTurns = Number(group[0].max_turns || currentTurn);
+    const topic = group[0].topic || stripMeetingHeader(group[0].message);
+    const roster =
+      Array.isArray(group[0].participants) && group[0].participants.length
+        ? group[0].participants.map((source) => speakerOf(source).label).join(' → ')
+        : '';
+
+    const dots = h('div', { class: 'dots', 'aria-hidden': 'true' });
+    for (let turn = 1; turn <= totalTurns; turn += 1) {
+      const className =
+        pending && turn === currentTurn ? 'current' : turn < currentTurn || (!pending && turn <= currentTurn) ? 'done' : '';
+      dots.append(h('span', { class: className }));
+    }
+
+    const stateText = pending
+      ? `${currentTurn}/${totalTurns}턴 · ${speakerOf(pending.source).label} 답변 대기`
+      : canceled
+        ? `${currentTurn}/${totalTurns}턴 · 취소되어 중단됨`
+        : `${currentTurn}/${totalTurns}턴 · 회의 종료`;
+
+    el.meetingCard.replaceChildren(
+      h('p', { class: 'meeting-topic' }, topic),
+      h('p', { class: `meeting-state${canceled && !pending ? ' canceled' : ''}` }, stateText),
+      roster ? h('p', { class: 'meeting-roster' }, roster) : null,
+      dots,
+    );
+  }
+
+  // ── 동기화 · 스마트 폴링 ───────────────────────────────────────────────
+  async function syncRoom() {
+    if (!state.session || state.busy.feed) return;
+    state.busy.feed = true;
     try {
-      const data = await api('/api/muse-chat/send', {
-        method: 'POST',
-        body: {
-          message,
-          target: state.target,
-          // 구버전 릴레이 호환: target을 모르면 source만 보고 고른다.
-          source: state.target === 'pickle' ? 'pickle' : 'web',
-          meeting_turns: 1,
-        },
-      });
-      const created = Array.isArray(data.items) && data.items.length ? data.items : data.item ? [data.item] : [];
-      if (created.length) {
-        state.orders.push(...created);
-        persistOrders();
-        renderOrders();
+      const data = await api('/api/agent-chat/feed?limit=200');
+      state.feed = data.items || [];
+      state.lastSync = Date.now();
+      // 《응답 대기가 모두 끝났으면 빠른 확인을 멈추고 평상시 주기로 돌아간다.
+      if (Date.now() < state.fastUntil && !state.feed.some((item) => item.status === 'pending')) {
+        state.fastUntil = 0;
       }
-      el.orderInput.value = '';
-      el.orderInput.focus();
-      toast(`${TARGET_LABELS[state.target] || TARGET_LABELS.web}에게 전달했어요`);
-      refreshSoon();
+      renderRoom();
+      await ackVisible();
+    } catch (error) {
+      state.lastSync = Date.now();
+      if (error.kind !== 'unauthorized') console.warn('[room] 동기화 실패', error.message);
+    } finally {
+      state.busy.feed = false;
+    }
+  }
+
+  async function ackVisible() {
+    const ids = state.feed
+      .filter((item) => item.status === 'done' && !item.acked && !state.hidden.has(item.id))
+      .map((item) => item.id);
+    if (!ids.length) return;
+    try {
+      const data = await api('/api/muse-chat/ack', { method: 'POST', body: { ids } });
+      const acked = new Set(data.acked || []);
+      for (const item of state.feed) if (acked.has(item.id)) item.acked = true;
+    } catch {
+      /* 확인 처리는 다음 동기화에서 재시도된다 */
+    }
+  }
+
+  function startFastPolling() {
+    state.fastUntil = Date.now() + FAST_WINDOW_MS;
+  }
+
+  function pollTick() {
+    if (!state.session || document.visibilityState !== 'visible') return;
+    const now = Date.now();
+    const fast = now < state.fastUntil;
+    const interval = fast ? FAST_POLL_MS : FEED_POLL_MS;
+    if (!state.lastSync || now - state.lastSync >= interval - 150) void syncRoom();
+  }
+
+  function startPolling() {
+    if (startPolling.started) return;
+    startPolling.started = true;
+    setInterval(pollTick, 1000);
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible' || !state.session) return;
+      state.lastSync = 0;
+      void syncRoom();
+    });
+    window.addEventListener('focus', () => {
+      if (!state.session) return;
+      void syncRoom();
+    });
+    window.addEventListener('offline', () => toast('인터넷 연결이 끊겼어요.', 'error'));
+  }
+
+  // ── 전송 ───────────────────────────────────────────────────────────────
+  function sendToast(meeting, target, mentionTarget) {
+    if (meeting) return `${state.turns}턴 회의를 시작했어요 · 뮤즈 → 피클`;
+    const prefix = mentionTarget ? '멘션 기준 · ' : '';
+    if (target === 'both') return `${prefix}뮤즈·피클에게 함께 보냈어요`;
+    return `${prefix}${TARGET_LABELS[target] || TARGET_LABELS.web}에게 전달했어요`;
+  }
+
+  async function sendMessage() {
+    if (!state.session || state.busy.room) return;
+    const message = el.roomInput.value.trim();
+    if (!message) {
+      el.roomInput.focus();
+      toast(state.mode === 'meeting' ? '회의 주제를 입력해 주세요.' : '메시지를 입력해 주세요.', 'error');
+      return;
+    }
+    const meeting = state.mode === 'meeting';
+    // 1회 질문: 멘션이 있으면 멘션 대상으로 자동 라우팅, 없으면 + 시트의 기본 대상을 따른다.
+    const mentionTarget = meeting ? null : resolveMentionTarget(message);
+    const target = meeting ? null : mentionTarget || state.target;
+    const body = {
+      message,
+      meeting_turns: meeting ? state.turns : 1,
+      // 회의는 서버 규칙대로 뮤즈가 시작하고(마지막 턴도 뮤즈), 1회 질문은 고른 대상에게 보낸다.
+      source: meeting ? 'agent-room' : target === 'pickle' ? 'pickle' : 'web',
+    };
+    if (!meeting) body.target = target;
+
+    state.busy.room = true;
+    setBusy(el.roomSend, true);
+    try {
+      const data = await api('/api/muse-chat/send', { method: 'POST', body });
+      el.roomInput.value = '';
+      autoResize();
+      closeMention();
+      const created = Array.isArray(data.items) && data.items.length ? data.items : data.item ? [data.item] : [];
+      for (const item of created) {
+        if (!state.feed.some((existing) => existing.id === item.id)) state.feed.push(item);
+      }
+      state.forceScroll = true;
+      renderRoom();
+      toast(sendToast(meeting, target, mentionTarget));
+      startFastPolling();
+      await syncRoom();
+      el.roomInput.focus();
     } catch (error) {
       toastError(error);
     } finally {
-      state.busy.order = false;
-      setBusy(el.orderSend, false);
+      state.busy.room = false;
+      setBusy(el.roomSend, false);
     }
   }
 
-  // 답변은 서버 폴링이 25초 간격이라, 보낸 직후 한두 번 더 확인해 빨리 보여 준다.
-  function refreshSoon(delays = [2500, 7000, 15000]) {
-    for (const delay of delays) {
-      clearTimeout(refreshSoon._timers?.[delay]);
-      const timer = setTimeout(() => {
-        if (!state.session) return;
-        if (state.tab === 'room') syncRoom();
-        else syncOrders();
-      }, delay);
-      refreshSoon._timers = { ...(refreshSoon._timers || {}), [delay]: timer };
-    }
-  }
-
-  // ── 대기 취소 (비서실 지시 + 에이전트 채팅방) ─────────────────
+  // ── 대기 취소 ──────────────────────────────────────────────────────────
   function cancelButton(item) {
     const meeting = Boolean(item.meeting_id);
     const button = h(
@@ -729,13 +1365,6 @@
     const target = new Set(ids);
     if (!target.size) return;
     const stamp = new Date().toISOString();
-    for (const item of state.orders) {
-      if (target.has(item.id)) {
-        item.status = 'canceled';
-        item.turns_left = 0;
-        item.replied_at = item.replied_at || stamp;
-      }
-    }
     for (const item of state.feed) {
       if (target.has(item.id)) {
         item.status = 'canceled';
@@ -743,9 +1372,7 @@
         item.replied_at = item.replied_at || stamp;
       }
     }
-    persistOrders();
-    renderOrders();
-    if (state.feed.length) renderRoom();
+    renderRoom();
   }
 
   async function cancelPending(item, button) {
@@ -762,11 +1389,11 @@
       } else {
         toast(data.reason === 'not_pending' ? '이미 처리돼 취소할 항목이 없어요' : '취소할 항목이 없어요');
       }
-      await refreshAfterCancel();
+      await syncRoom();
     } catch (error) {
       if (error.status === 404) {
         toast('이미 서버에서 정리된 항목이에요. 목록을 새로 고칠게요.');
-        await refreshAfterCancel();
+        await syncRoom();
       } else {
         toastError(error);
       }
@@ -776,295 +1403,9 @@
     }
   }
 
-  async function refreshAfterCancel() {
-    if (state.tab === 'room') await syncRoom();
-    else await syncOrders();
-  }
-
-  // ── 에이전트 채팅방 ────────────────────────────────────────────────────────
+  // ── 화면 정리 / 되돌리기 ───────────────────────────────────────────────
   function persistHidden() {
     writeJSON(KEYS.hidden, Array.from(state.hidden));
-  }
-
-  function updateUndo() {
-    el.roomUndo.disabled = state.hidden.size === 0;
-  }
-
-  function sameQuestion(a, b) {
-    if (!a || !b || a.meeting_id || b.meeting_id) return false;
-    // 같은 질문을 같은 대상에게 두 번 보낸 경우까지 묶지 않도록 서로 다른 대상일 때만 공유로 본다.
-    if (a.source === b.source) return false;
-    if (stripMeetingHeader(a.message) !== stripMeetingHeader(b.message)) return false;
-    const gap = Math.abs(new Date(a.created_at || 0).getTime() - new Date(b.created_at || 0).getTime());
-    return gap < 5000;
-  }
-
-  function sharedQuestionIds(items) {
-    const shared = new Set();
-    for (let index = 0; index < items.length; index += 1) {
-      const next = items[index + 1];
-      if (sameQuestion(items[index], next)) {
-        shared.add(items[index].id);
-        shared.add(next.id);
-      }
-    }
-    return shared;
-  }
-
-  function targetPendingRow(item) {
-    const speaker = speakerOf(item.source);
-    const canceled = item.status === 'canceled';
-    const label = canceled
-      ? `🚫 ${speaker.label} · 보내지 않았어요`
-      : `⏳ ${speaker.label} 답변 대기`;
-    const badge = h('div', { class: `target-badge ${speaker.key}${canceled ? ' canceled' : ''}` }, label);
-    if (canceled) return h('div', { class: 'target-row' }, badge);
-    return h('div', { class: 'target-row' }, badge, cancelButton(item));
-  }
-
-  function renderRoom() {
-    const items = state.feed.filter((item) => !state.hidden.has(item.id));
-    const nearBottom =
-      el.roomMessages.scrollHeight - el.roomMessages.scrollTop - el.roomMessages.clientHeight < 140;
-    el.roomMessages.replaceChildren();
-    el.roomEmpty.hidden = items.length > 0;
-    el.roomMessages.hidden = items.length === 0;
-    const emptyText = $('room-empty-text');
-    if (emptyText) {
-      emptyText.textContent = state.hidden.size
-        ? '화면을 정리했어요. 되돌리기로 복구할 수 있어요.'
-        : '아직 대화가 없어요. 아래에서 질문하거나 자동 회의를 시작해 보세요.';
-    }
-
-    const shared = sharedQuestionIds(items);
-
-    let lastDay = '';
-    for (let index = 0; index < items.length; index += 1) {
-      const item = items[index];
-      const day = fmtDay(item.created_at);
-      if (day && day !== lastDay) {
-        el.roomMessages.append(h('div', { class: 'day-divider' }, day));
-        lastDay = day;
-      }
-
-      if (item.meeting_id && Number(item.turn_index) >= 2) {
-        el.roomMessages.append(relayBadge(item));
-        if (item.status === 'done' && item.reply) {
-          el.roomMessages.append(bubble(speakerOf(item.source).key, item.reply, item, speakerOf(item.source)));
-        }
-        continue;
-      }
-
-      // 같은 질문을 둘 다에게 보낸 경우: 질문은 한 번만 그리고, 대상별 대기·답변을 아래에 붙인다.
-      const prev = items[index - 1];
-      const isShared = shared.has(item.id);
-      const continuation = isShared && prev && shared.has(prev.id) && sameQuestion(prev, item);
-      if (!continuation) {
-        // item.author가 있으면 그 AI가 직접 올린 글(예: 메타 뮤즈가 from-muse로 보낸 발제)이다.
-        // 사용자가 쓴 글이 아니므로 '나'가 아니라 그 발신자 이름·아바타로 그린다(server: v1.9.0).
-        const author = item.author ? speakerOf(item.author) : null;
-        el.roomMessages.append(
-          author
-            ? bubble(author.key, stripMeetingHeader(item.message), item, author, { cancel: !isShared })
-            : bubble('me', stripMeetingHeader(item.message), item, { label: '나', short: '나' }, { cancel: !isShared }),
-        );
-      }
-      if (isShared && item.status !== 'done') {
-        el.roomMessages.append(targetPendingRow(item));
-      }
-      if (item.status === 'done' && item.reply) {
-        const speaker = speakerOf(item.source);
-        el.roomMessages.append(bubble(speaker.key, item.reply, item, speaker));
-      }
-    }
-
-    updateRoomStatus();
-    updateUndo();
-    updateMeetingCard();
-
-    if (state.forceScroll || nearBottom) {
-      state.forceScroll = false;
-      requestAnimationFrame(() => {
-        el.roomMessages.scrollTop = el.roomMessages.scrollHeight;
-      });
-    }
-  }
-
-  function bubble(side, text, item, speaker, options = {}) {
-    const isMe = side === 'me';
-    const meta = h('div', { class: 'msg-meta' });
-    if (item.meeting_id) {
-      meta.append(h('span', { class: 'turn-chip' }, `회의 ${item.turn_index}/${item.max_turns}`));
-    }
-    if (item.status === 'canceled') {
-      meta.append(h('span', { class: 'turn-chip canceled' }, '🚫 취소됨'));
-    }
-    const time = isMe ? fmtTime(item.created_at) : fmtTime(item.replied_at || item.created_at);
-    if (time) meta.append(h('time', { datetime: item.replied_at || item.created_at }, time));
-    if (item.status === 'pending' && options.cancel !== false) meta.append(cancelButton(item));
-
-    const body = h(
-      'div',
-      { class: 'msg-body' },
-      h('div', { class: 'msg-name' }, isMe ? '나' : speaker.label),
-      h('div', { class: 'bubble' }, text),
-      meta,
-    );
-    const avatar = h('span', { class: `avatar ${side}`, 'aria-hidden': 'true' }, isMe ? '나' : speaker.short);
-    return h('div', { class: `msg ${side}` }, avatar, body);
-  }
-
-  function relayBadge(item) {
-    const speaker = speakerOf(item.source);
-    const canceled = item.status === 'canceled';
-    const pending = item.status === 'pending';
-    const label = canceled
-      ? `🚫 회의 ${item.turn_index}/${item.max_turns} · 취소됨`
-      : pending
-        ? `🤝 회의 ${item.turn_index}/${item.max_turns} · ${speaker.label}에게 전달 중`
-        : `🤝 회의 ${item.turn_index}/${item.max_turns} · ${speaker.label} 답변 도착`;
-    const badge = h(
-      'div',
-      { class: `relay-badge${canceled ? ' canceled' : pending ? '' : ' done'}` },
-      label,
-    );
-    if (!pending) return badge;
-    return h('div', { class: 'relay-row' }, badge, cancelButton(item));
-  }
-
-  function updateRoomStatus() {
-    const pending = state.feed.filter((item) => item.status === 'pending');
-    if (pending.length) {
-      const labels = [...new Set(pending.map((item) => speakerOf(item.source).label))];
-      const extra = pending.length > 1 ? ` 외 ${pending.length - 1}건` : '';
-      el.roomStatus.textContent = `다음 답변을 기다려요 · ${labels.join(', ')}${extra}`;
-      el.roomStatus.className = 'room-status waiting';
-    } else if (state.feed.some((item) => item.status === 'done')) {
-      el.roomStatus.textContent = '모든 답변이 도착했어요';
-      el.roomStatus.className = 'room-status done';
-    } else if (state.feed.some((item) => item.status === 'canceled')) {
-      el.roomStatus.textContent = '대기 중이던 메시지를 취소했어요';
-      el.roomStatus.className = 'room-status canceled';
-    } else if (state.feed.length) {
-      el.roomStatus.textContent = '모든 답변이 도착했어요';
-      el.roomStatus.className = 'room-status done';
-    } else {
-      el.roomStatus.textContent = '지시를 보내면 대화가 시작돼요';
-      el.roomStatus.className = 'room-status';
-    }
-  }
-
-  function updateMeetingCard() {
-    const meetings = state.feed.filter((item) => item.meeting_id);
-    if (!meetings.length) {
-      el.meetingCard.replaceChildren(h('p', { class: 'muted' }, '진행 중인 회의가 없어요'));
-      return;
-    }
-    const latestId = meetings[meetings.length - 1].meeting_id;
-    const group = meetings.filter((item) => item.meeting_id === latestId);
-    const pending = group.find((item) => item.status === 'pending');
-    const canceled = group.some((item) => item.status === 'canceled');
-    const maxTurns = Number(group[0].max_turns || group.length);
-    const currentTurn = pending ? Number(pending.turn_index) : Number(group[group.length - 1].turn_index || maxTurns);
-    const totalTurns = Number(group[0].max_turns || currentTurn);
-    const topic = group[0].topic || stripMeetingHeader(group[0].message);
-    const roster = Array.isArray(group[0].participants) && group[0].participants.length
-      ? group[0].participants.map((source) => speakerOf(source).label).join(' → ')
-      : '';
-
-    const dots = h('div', { class: 'dots', 'aria-hidden': 'true' });
-    for (let turn = 1; turn <= totalTurns; turn += 1) {
-      const className = pending && turn === currentTurn ? 'current' : turn < currentTurn || (!pending && turn <= currentTurn) ? 'done' : '';
-      dots.append(h('span', { class: className }));
-    }
-
-    const stateText = pending
-      ? `${currentTurn}/${totalTurns}턴 · ${speakerOf(pending.source).label} 답변 대기`
-      : canceled
-        ? `${currentTurn}/${totalTurns}턴 · 취소되어 중단됨`
-        : `${currentTurn}/${totalTurns}턴 · 회의 종료`;
-
-    el.meetingCard.replaceChildren(
-      h('p', { class: 'meeting-topic' }, topic),
-      h('p', { class: `meeting-state${canceled && !pending ? ' canceled' : ''}` }, stateText),
-      roster ? h('p', { class: 'meeting-roster' }, roster) : null,
-      dots,
-    );
-  }
-
-  async function syncRoom() {
-    if (!state.session || state.busy.feed) return;
-    state.busy.feed = true;
-    try {
-      const data = await api('/api/agent-chat/feed?limit=200');
-      state.feed = data.items || [];
-      renderRoom();
-      await ackVisible();
-    } catch (error) {
-      if (error.kind !== 'unauthorized') console.warn('[room] 동기화 실패', error.message);
-    } finally {
-      state.busy.feed = false;
-    }
-  }
-
-  async function ackVisible() {
-    const ids = state.feed
-      .filter((item) => item.status === 'done' && !item.acked && !state.hidden.has(item.id))
-      .map((item) => item.id);
-    if (!ids.length) return;
-    try {
-      const data = await api('/api/muse-chat/ack', { method: 'POST', body: { ids } });
-      const acked = new Set(data.acked || []);
-      for (const item of state.feed) if (acked.has(item.id)) item.acked = true;
-    } catch {
-      /* 확인 처리는 다음 동기화에서 재시도된다 */
-    }
-  }
-
-  async function sendRoom() {
-    if (!state.session || state.busy.room) return;
-    const message = el.roomInput.value.trim();
-    if (!message) {
-      el.roomInput.focus();
-      toast(state.mode === 'meeting' ? '회의 주제를 입력해 주세요.' : '질문을 입력해 주세요.', 'error');
-      return;
-    }
-    const meeting = state.mode === 'meeting';
-    const body = {
-      message,
-      meeting_turns: meeting ? state.turns : 1,
-      // 회의는 서버 규칙대로 뮤즈가 시작하고(마지막 턴도 뮤즈), 1회 질문은 고른 대상에게 보낸다.
-      source: meeting ? 'agent-room' : state.target === 'pickle' ? 'pickle' : 'web',
-    };
-    if (!meeting) body.target = state.target;
-
-    state.busy.room = true;
-    setBusy(el.roomSend, true);
-    try {
-      const data = await api('/api/muse-chat/send', { method: 'POST', body });
-      el.roomInput.value = '';
-      const created = Array.isArray(data.items) && data.items.length ? data.items : data.item ? [data.item] : [];
-      for (const item of created) {
-        if (!state.feed.some((existing) => existing.id === item.id)) state.feed.push(item);
-      }
-      state.forceScroll = true;
-      renderRoom();
-      toast(
-        meeting
-          ? `${state.turns}턴 회의를 시작했어요 · 뮤즈 → 피클`
-          : state.target === 'both'
-            ? '뮤즈·피클에게 함께 보냈어요'
-            : `${TARGET_LABELS[state.target] || TARGET_LABELS.web}에게 전달했어요`,
-      );
-      await syncRoom();
-      refreshSoon();
-      el.roomInput.focus();
-    } catch (error) {
-      toastError(error);
-    } finally {
-      state.busy.room = false;
-      setBusy(el.roomSend, false);
-    }
   }
 
   function clearRoom() {
@@ -1073,7 +1414,7 @@
     persistHidden();
     state.forceScroll = true;
     renderRoom();
-    toast('화면에서만 정리했어요. 오른쪽 위 되돌리기로 복구할 수 있어요');
+    toast('화면에서만 정리했어요. 메뉴(≡) 안의 되돌리기로 복구할 수 있어요');
   }
 
   function undoClear() {
@@ -1084,18 +1425,24 @@
     toast('정리하기 전으로 되돌렸어요');
   }
 
-  // ── 모드 / 턴 수 ───────────────────────────────────────────────────────
-  function updateRoomHint() {
+  // ── 모드 / 턴 수 / 기본 대상 ────────────────────────────────────────────
+  function updateComposerPlaceholder() {
+    if (!el.roomInput) return;
     if (state.mode === 'meeting') {
-      el.roomHint.textContent = `${state.turns}턴 · 약 ${Math.round(state.turns * 2.5)}분 걸려요. 뮤즈 → 피클 순서로 답해요.`;
-      return;
+      el.roomInput.placeholder = `회의 주제 입력 (${state.turns}턴)`;
+    } else {
+      el.roomInput.placeholder = '메시지 입력 (@뮤즈 · @피클 · @all)';
     }
-    el.roomHint.textContent =
-      state.target === 'both'
-        ? '뮤즈와 피클에게 같은 질문을 함께 보내요. 답변은 각자 따로 와요.'
-        : state.target === 'pickle'
-          ? '피클이 직접 실행해 확인한 뒤 답해요.'
-          : '답변은 보통 1분 안에 도착해요.';
+  }
+
+  function updateRoomHint() {
+    if (!el.roomHint) return;
+    if (state.mode === 'meeting') {
+      el.roomHint.textContent = `${state.turns}턴 · 약 ${Math.round(state.turns * 2.5)}분 걸려요. 뮤즈 → 피클 순서로 답하고 마지막 요약은 뮤즈가 맡아요.`;
+    } else {
+      el.roomHint.textContent = `멘션을 쓰면 그 대상에게 바로 가요 (@뮤즈 · @피클 · @all). 멘션이 없으면 기본 대상인 ${TARGET_LABELS[state.target]}에게 보내요.`;
+    }
+    updateComposerPlaceholder();
   }
 
   function setMode(mode) {
@@ -1105,12 +1452,10 @@
     el.modeMeeting.classList.toggle('active', meeting);
     el.modeSingle.setAttribute('aria-pressed', String(!meeting));
     el.modeMeeting.setAttribute('aria-pressed', String(meeting));
-    el.turnPills.hidden = !meeting;
-    if (el.roomTargetRow) el.roomTargetRow.hidden = meeting;
-    el.roomInput.placeholder = meeting
-      ? '회의 주제를 입력하세요 (예: 12월 콘텐츠 캘린더 기획)'
-      : '질문을 입력하세요 (예: 이번 주 할 일 정리)';
-    el.roomSend.textContent = meeting ? '회의 시작' : '보내기';
+    if (el.turnSection) el.turnSection.hidden = !meeting;
+    if (el.turnPills) el.turnPills.hidden = !meeting;
+    if (el.targetSection) el.targetSection.hidden = meeting;
+    el.roomSend.textContent = meeting ? '회의 시작' : '전송';
     updateRoomHint();
     sessionStorage.setItem(KEYS.mode, state.mode);
   }
@@ -1124,27 +1469,23 @@
       pill.setAttribute('aria-checked', String(active));
     }
     sessionStorage.setItem(KEYS.turns, String(value));
-    if (state.mode === 'meeting') setMode('meeting');
+    updateRoomHint();
   }
 
   function setTarget(target) {
-    state.target = TARGETS.includes(normalizeTarget(target)) ? normalizeTarget(target) : 'web';
-    for (const segment of el.segments) {
-      const active = segment.dataset.target === state.target;
-      segment.classList.toggle('active', active);
-      segment.setAttribute('aria-checked', String(active));
-    }
+    const normalized = normalizeTarget(target);
+    state.target = TARGETS.includes(normalized) ? normalized : 'web';
     for (const segment of el.roomTargets || []) {
       const active = segment.dataset.target === state.target;
       segment.classList.toggle('active', active);
       segment.setAttribute('aria-checked', String(active));
     }
-    el.targetHint.textContent = TARGET_HINTS[state.target];
+    if (el.targetHint) el.targetHint.textContent = TARGET_HINTS[state.target];
     updateRoomHint();
     sessionStorage.setItem(KEYS.target, state.target);
   }
 
-  // ── 알림(웹 푸시) ──────────────────────────────────────
+  // ── 알림(웹 푸시) ──────────────────────────────────────────────────────
   // 아이폰은 16.4+ 사파리에서 '홈 화면에 추가'한 앱으로 열었을 때만 웹 푸시를 받는다.
   // 서버(Render 무료)는 재시작하면 /tmp가 비어 구독을 잊으므로, 앱을 열 때마다
   // (권한이 이미 허용된 경우) 구독을 조용히 다시 등록해 스스로 복구한다.
@@ -1227,7 +1568,7 @@
   function handlePushError(error) {
     const name = error && error.name;
     if (name === 'NotAllowedError') {
-      toast('알림 권한이 허용되지 않았어요. 아이폰 설정 > 알림 > AI 비서실에서 허용해 주세요.', 'error');
+      toast('알림 권한이 허용되지 않았어요. 아이폰 설정 > 알림 > Mason Talk에서 허용해 주세요.', 'error');
     } else if (name === 'AbortError') {
       toast('알림 등록이 중단됐어요. 잠시 뒤 다시 시도해 주세요.', 'error');
     } else if (name === 'InvalidStateError') {
@@ -1257,7 +1598,7 @@
       if (permission !== 'granted') {
         toast(
           permission === 'denied'
-            ? '알림이 꺼져 있어요. 아이폰 설정 > 알림 > AI 비서실에서 허용해 주세요.'
+            ? '알림이 꺼져 있어요. 아이폰 설정 > 알림 > Mason Talk에서 허용해 주세요.'
             : '알림을 받으려면 권한을 허용해 주세요.',
           'error',
         );
@@ -1401,7 +1742,7 @@
       hint = state.push.reason || '';
     } else if (state.push.permission === 'denied') {
       text = '알림이 꺼져 있어요.';
-      hint = '아이폰 설정 > 알림 > AI 비서실에서 허용으로 바꾼 뒤 앱을 다시 열어 주세요.';
+      hint = '아이폰 설정 > 알림 > Mason Talk에서 허용으로 바꾼 뒤 앱을 다시 열어 주세요.';
     } else if (on) {
       text = '이 기기에서 답변 알림을 받고 있어요.';
       hint = '앱을 열지 않아도 잠금 화면에 답변 도착을 알려드려요.';
@@ -1430,19 +1771,16 @@
   // 패널을 방금 연 탭이 바깥 클릭으로 오인돼 바로 닫히지 않도록 여는 시각을 기억한다.
   let pushPanelOpenedAt = 0;
 
-  // 지금 이 기기에서 알림을 받고 있는 상태인지(권한 허용 + 구독 등록 완료).
   function pushIsOn() {
     return Boolean(state.push.supported && state.push.permission === 'granted' && state.push.subscribed);
   }
 
-  // 패널을 헤더의 알림 버튼 바로 아래에 붙인다. 노치·상태바·주소창 높이가 기기마다 달라도
-  // 패널이 화면 밖으로 밀리거나 버튼을 가리지 않게 실제 위치를 재서 놓는다.
+  // 패널을 헤더의 알림 버튼 바로 아래에 붙인다(기기별 노치·상태바 높이와 무관하게).
   function placePushPanel() {
     if (!el.pushPanel || !el.pushToggle) return;
     const toggleRect = el.pushToggle.getBoundingClientRect();
     const header = document.querySelector('.app-header');
     const headerRect = header ? header.getBoundingClientRect() : null;
-    // 버튼과 헤더 중 더 아래쪽 끝에 붙여 헤더 글자를 가리지 않게 한다.
     const anchorBottom = Math.max(toggleRect.bottom, headerRect ? headerRect.bottom : 0);
     const viewport = window.innerHeight || 0;
     const top = Math.max(8, Math.min(anchorBottom + 8, Math.max(8, viewport - 132)));
@@ -1471,8 +1809,7 @@
   }
 
   // 헤더의 알림 버튼 한 번으로 끝내기:
-  //  · 아직 꺼져 있으면 패널을 거치지 않고 곧바로 권한 요청 → 구독 등록까지 진행한다.
-  //    (아이폰은 사용자가 탭한 그 순간의 제스처 안에서 권한 팝업을 띄워야 확실히 뜬다.)
+  //  · 아직 꺼져 있으면 곧바로 권한 요청 → 구독 등록까지 진행한다.
   //  · 이미 켜져 있으면 설정 패널을 열어 테스트 알림·끄기를 고를 수 있게 한다.
   function onPushToggleTap() {
     if (state.push.busy) return;
@@ -1484,59 +1821,98 @@
     void enablePush();
   }
 
-  // ── 폴링 ───────────────────────────────────────────────────────────────
-  function startPolling() {
-    if (startPolling.started) return;
-    startPolling.started = true;
-    setInterval(() => {
-      if (!state.session || document.visibilityState !== 'visible' || state.tab !== 'orders') return;
-      syncOrders();
-    }, ORDER_POLL_MS);
-    setInterval(() => {
-      if (!state.session || document.visibilityState !== 'visible' || state.tab !== 'room') return;
-      syncRoom();
-    }, FEED_POLL_MS);
-
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState !== 'visible' || !state.session) return;
-      if (state.tab === 'room') syncRoom();
-      else syncOrders();
-    });
-    window.addEventListener('focus', () => {
-      if (!state.session) return;
-      if (state.tab === 'room') syncRoom();
-      else syncOrders();
-    });
-    window.addEventListener('offline', () => toast('인터넷 연결이 끊겼어요.', 'error'));
-  }
-
   // ── 이벤트 ─────────────────────────────────────────────────────────────
   function bindEvents() {
-    el.orderForm.addEventListener('submit', sendOrder);
-    for (const segment of el.segments) {
-      segment.addEventListener('click', () => setTarget(segment.dataset.target));
-    }
-    for (const segment of el.roomTargets || []) {
-      segment.addEventListener('click', () => setTarget(segment.dataset.target));
-    }
+    // 드로어(≡)
+    el.drawerOpen.addEventListener('click', () => openDrawer());
+    el.drawerClose.addEventListener('click', closeDrawer);
+    el.drawerBackdrop.addEventListener('click', closeDrawer);
+    el.meetingNoticeBtn.addEventListener('click', () => openDrawer());
+    el.searchButton.addEventListener('click', () => openDrawer({ focusSearch: true }));
 
-    el.tabOrders.addEventListener('click', () => setTab('orders', { refresh: true }));
-    el.tabRoom.addEventListener('click', () => setTab('room', { refresh: true }));
-    document.querySelector('.tabs').addEventListener('keydown', (event) => {
-      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
-      event.preventDefault();
-      const next = state.tab === 'room' ? 'orders' : 'room';
-      setTab(next, { refresh: true });
-      (next === 'room' ? el.tabRoom : el.tabOrders).focus();
+    // 검색 · 필터
+    el.roomSearch.addEventListener('input', () => {
+      state.query = el.roomSearch.value;
+      state.forceScroll = true;
+      renderRoom();
+    });
+    for (const chip of el.filterChips) {
+      chip.addEventListener('click', () => setFilter(chip.dataset.filter));
+    }
+    el.filterReset.addEventListener('click', resetFilters);
+
+    // + 시트
+    el.plusButton.addEventListener('click', toggleSheet);
+    el.sheetClose.addEventListener('click', closeSheet);
+    el.sheetBackdrop.addEventListener('click', closeSheet);
+    el.sheetDone.addEventListener('click', () => {
+      closeSheet();
+      el.roomInput.focus();
     });
 
+    // 모드 · 턴 수 · 기본 대상
     el.modeSingle.addEventListener('click', () => setMode('single'));
     el.modeMeeting.addEventListener('click', () => setMode('meeting'));
     for (const pill of el.pills) {
       pill.addEventListener('click', () => setTurns(Number(pill.dataset.turns)));
     }
+    for (const segment of el.roomTargets || []) {
+      segment.addEventListener('click', () => setTarget(segment.dataset.target));
+    }
 
-    el.roomSend.addEventListener('click', sendRoom);
+    // 멘션 팝업: 탭으로 삽입 (mousedown 기본동작을 막아 textarea 포커스를 유지)
+    for (const button of el.mentionButtons) {
+      button.addEventListener('mousedown', (event) => event.preventDefault());
+      button.addEventListener('click', () => {
+        const mention = MENTIONS.find((entry) => entry.name === button.dataset.mention);
+        if (mention) insertMention(mention);
+      });
+    }
+
+    // 입력창: 자동 높이 + 멘션 자동완성 + Enter 전송
+    el.roomInput.addEventListener('input', () => {
+      autoResize();
+      updateMentionPopup();
+    });
+    el.roomInput.addEventListener('click', updateMentionPopup);
+    el.roomInput.addEventListener('blur', () => {
+      setTimeout(() => {
+        if (document.activeElement !== el.roomInput) closeMention();
+      }, 140);
+    });
+    el.roomInput.addEventListener('keydown', (event) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (state.mention.open) {
+        const items = state.mention.items;
+        if (event.key === 'ArrowDown') {
+          event.preventDefault();
+          state.mention.index = (state.mention.index + 1) % items.length;
+          renderMentionPopup();
+          return;
+        }
+        if (event.key === 'ArrowUp') {
+          event.preventDefault();
+          state.mention.index = (state.mention.index - 1 + items.length) % items.length;
+          renderMentionPopup();
+          return;
+        }
+        if (event.key === 'Enter' || event.key === 'Tab') {
+          event.preventDefault();
+          insertMention(items[state.mention.index]);
+          return;
+        }
+        if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+          closeMention();
+          return;
+        }
+      }
+      if (event.key === 'Enter' && !event.shiftKey) {
+        event.preventDefault();
+        void sendMessage();
+      }
+    });
+
+    el.roomSend.addEventListener('click', () => void sendMessage());
     el.roomClear.addEventListener('click', clearRoom);
     el.roomUndo.addEventListener('click', undoClear);
     el.logout.addEventListener('click', () => logout('로그아웃했어요.'));
@@ -1552,8 +1928,6 @@
     if (el.pushEnable) el.pushEnable.addEventListener('click', enablePush);
     if (el.pushTest) el.pushTest.addEventListener('click', () => sendTestPush());
     if (el.pushDisable) el.pushDisable.addEventListener('click', disablePush);
-    // 패널 밖을 누르면 닫는다. 여는 데 쓰인 탭이 같은 이벤트로 닫아 버리지 않도록
-    // 열린 시각(350ms)과 대상 요소를 함께 확인한다(모바일 사파리에서 열리자마자 닫히던 문제).
     document.addEventListener('click', (event) => {
       if (!el.pushPanel || el.pushPanel.hidden) return;
       if (Date.now() - pushPanelOpenedAt < 350) return;
@@ -1561,26 +1935,24 @@
       closePushPanel();
     });
     document.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape') closePushPanel();
+      if (event.key !== 'Escape') return;
+      if (state.mention.open) {
+        closeMention();
+      } else if (el.sheetRoot && !el.sheetRoot.hidden) {
+        closeSheet();
+      } else if (el.drawerRoot && !el.drawerRoot.hidden) {
+        closeDrawer();
+      } else {
+        closePushPanel();
+      }
     });
-    // 화면을 돌리거나 키보드가 올라와 높이가 바뀌면 열려 있는 패널 위치를 다시 잡는다.
     window.addEventListener('resize', () => {
       if (el.pushPanel && !el.pushPanel.hidden) placePushPanel();
+      autoResize();
     });
-
-    for (const textarea of [el.roomInput, el.orderInput]) {
-      textarea.addEventListener('keydown', (event) => {
-        if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
-        event.preventDefault();
-        if (textarea === el.roomInput) sendRoom();
-        else el.orderForm.requestSubmit();
-      });
-    }
   }
 
   // ── 부트 ───────────────────────────────────────────────────────────────
-  // 서비스 워커: 홈 화면 웹앱(PWA) 설치 조건을 채우고, 웹 푸시를 받을 자리를 열어 둔다.
-  // 캐시는 하지 않으므로 화면은 늘 서버의 최신 파일을 쓴다.
   function registerServiceWorker() {
     if (!('serviceWorker' in navigator)) return;
     const secure = location.protocol === 'https:' || /^(localhost|127\.0\.0\.1)$/.test(location.hostname);
@@ -1592,8 +1964,7 @@
     navigator.serviceWorker.addEventListener('message', (event) => {
       const type = event.data && event.data.type;
       if (type === 'push-click' && state.session) {
-        if (state.tab === 'room') syncRoom();
-        else syncOrders();
+        void syncRoom();
       } else if (type === 'push-resubscribe' && state.session) {
         void syncPush();
       }
@@ -1601,17 +1972,12 @@
   }
 
   function restorePrefs() {
-    const tab = sessionStorage.getItem(KEYS.tab);
-    state.tab = tab === 'room' ? 'room' : 'orders';
     const mode = sessionStorage.getItem(KEYS.mode);
     state.mode = mode === 'meeting' ? 'meeting' : 'single';
     const turns = Number(sessionStorage.getItem(KEYS.turns));
     state.turns = [4, 6, 8].includes(turns) ? turns : 4;
-    const target = sessionStorage.getItem(KEYS.target);
-    const normalizedTarget = normalizeTarget(target);
-    state.target = TARGETS.includes(normalizedTarget) ? normalizedTarget : 'web';
-    const orders = readJSON(KEYS.orders, []);
-    state.orders = Array.isArray(orders) ? orders.filter((item) => item && item.id) : [];
+    const target = normalizeTarget(sessionStorage.getItem(KEYS.target));
+    state.target = TARGETS.includes(target) ? target : 'web';
     const hidden = readJSON(KEYS.hidden, []);
     state.hidden = new Set(Array.isArray(hidden) ? hidden : []);
   }
@@ -1624,7 +1990,7 @@
     setMode(state.mode);
     setTurns(state.turns);
     setTarget(state.target);
-    renderOrders();
+    renderRoom();
     updateUndo();
     updatePushUI();
 
@@ -1641,6 +2007,41 @@
     }
     state.session = session;
     enterApp();
+  }
+
+  // 테스트용(순수 함수만 공개) — 화면 동작에는 쓰지 않는다.
+  if (typeof window !== 'undefined') {
+    window.__AIOfficeTest = Object.freeze({
+      findMentions,
+      resolveMentionTarget,
+      mentionMatches,
+      isLongText,
+      splitTrailingUrl,
+      appendRichText,
+      stripMeetingHeader,
+      sameQuestion,
+      sharedQuestionIds,
+      isMineItem,
+      matchesQuery,
+      fmtTime,
+      fmtDayFull,
+      dayKeyOf,
+      SPEAKERS,
+      MENTIONS,
+      getState: () => ({
+        feed: state.feed.length,
+        hidden: state.hidden.size,
+        expanded: state.expanded.size,
+        filter: state.filter,
+        query: state.query,
+        mode: state.mode,
+        turns: state.turns,
+        target: state.target,
+        mention: { ...state.mention, items: state.mention.items.map((m) => m.name) },
+        fastUntil: state.fastUntil,
+        lastSync: state.lastSync,
+      }),
+    });
   }
 
   if (document.readyState === 'loading') {

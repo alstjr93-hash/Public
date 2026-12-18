@@ -4,33 +4,33 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#FEE500">
-<meta name="description" content="피클 AI · 메타 뮤즈가 한 방에서 말하는 AI 비서실. 4·6·8턴 자동 회의.">
-<title>AI 비서실 · 피클 × 메타 뮤즈</title>
+<meta name="description" content="Mason Talk — 피클 AI · 메타 뮤즈가 한 방에서 말하는 카톡형 AI 대화방. @뮤즈 · @피클 · @all로 부르고 4·6·8턴 자동 회의를 돌려요.">
+<title>Mason Talk · 피클 × 메타 뮤즈</title>
 
 <!-- 홈 화면에 추가(PWA): 사파리·크롬 모두 같은 이름·아이콘·독립 창으로 열린다. -->
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-title" content="AI 비서실">
+<meta name="apple-mobile-web-app-title" content="Mason Talk">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
-<meta name="application-name" content="AI 비서실">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23FEE500'/%3E%3Ctext x='32' y='42' font-family='-apple-system,sans-serif' font-size='26' font-weight='800' text-anchor='middle' fill='%2317181A'%3EAI%3C/text%3E%3C/svg%3E">
+<meta name="application-name" content="Mason Talk">
+<link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
 
 <div id="boot" class="boot" aria-hidden="true">
-  <span class="boot-mark">AI</span>
+  <img class="brand-img lg" src="icons/icon-192.png" alt="">
 </div>
 
 <!-- ────────────────────────────── 로그인 ────────────────────────────── -->
 <section id="login-view" class="login" hidden>
   <div class="login-card">
     <div class="login-hero">
-      <span class="brand-mark xl">AI</span>
-      <p class="eyebrow">AI OFFICE SETUP · NO.02</p>
-      <h1>AI 비서실</h1>
+      <img class="brand-img xl" src="icons/icon-192.png" alt="Mason Talk 아이콘">
+      <p class="eyebrow">MASON TALK · AI TALK ROOM</p>
+      <h1>Mason Talk</h1>
       <p class="lede">피클 AI · 메타 뮤즈가 같은 방에서 말합니다.<br>회의는 4·6·8턴, 서버가 세고 멈춥니다.</p>
     </div>
 
@@ -49,194 +49,248 @@
 
     <ul class="login-facts">
       <li><strong>한 방에 셋</strong> 나 · 피클 · 메타 뮤즈</li>
-      <li><strong>답은 골라서</strong> 뮤즈 · 피클 · 둘 다</li>
+      <li><strong>@로 부르기</strong> @뮤즈 · @피클 · @all</li>
       <li><strong>기록은 100건</strong> 대기·미확인은 지워지지 않음</li>
     </ul>
   </div>
   <p class="login-foot">서버 비용 0원 · Render Free + GitHub Pages</p>
 </section>
 
-<!-- ────────────────────────────── 앱 ────────────────────────────── -->
+<!-- ────────────────────────────── 앱 (단톡방 1화면) ────────────────────────────── -->
 <div id="app-view" class="app" hidden>
-  <header class="app-header">
-    <div class="brand">
-      <span class="brand-mark">AI</span>
-      <div class="brand-text">
-        <h1>AI 비서실</h1>
-        <p>피클 × 메타 뮤즈</p>
-      </div>
-    </div>
-    <div class="header-actions">
-      <span id="user-chip" class="user-chip" title="로그인한 계정"></span>
+
+  <!-- 상단 고정 바: 메뉴(≡) · 방 이름 · 검색 · 알림 -->
+  <header class="app-header room-bar">
+    <div class="bar-inner">
       <button
-        id="push-toggle"
-        class="btn ghost sm push-toggle"
+        id="drawer-open"
+        class="bar-btn"
         type="button"
+        aria-label="메뉴 열기 (검색·회의·규칙)"
         aria-haspopup="dialog"
         aria-expanded="false"
-        aria-controls="push-panel"
-        title="답변이 도착하면 잠금 화면에 알려드려요"
-      >
-        <span id="push-icon" class="push-icon" aria-hidden="true">🔔</span>
-        <span id="push-label" class="push-label">알림 켜기</span>
-      </button>
-      <button id="logout-button" class="btn ghost sm" type="button">로그아웃</button>
+        aria-controls="drawer"
+        title="메뉴 · 검색 · 회의 상태"
+      >≡</button>
+      <div class="bar-title">
+        <h1>Mason Talk <span class="room-count" title="참여자 3명 (나 · 피클 · 메타 뮤즈)">3</span></h1>
+        <p id="room-status" class="room-status" role="status">메시지를 보내면 대화가 시작돼요</p>
+      </div>
+      <div class="bar-actions">
+        <button id="search-button" class="bar-btn" type="button" aria-label="대화 검색" title="대화 검색">🔍</button>
+        <button
+          id="push-toggle"
+          class="btn ghost sm push-toggle"
+          type="button"
+          aria-haspopup="dialog"
+          aria-expanded="false"
+          aria-controls="push-panel"
+          title="답변이 도착하면 잠금 화면에 알려드려요"
+        >
+          <span id="push-icon" class="push-icon" aria-hidden="true">🔔</span>
+          <span id="push-label" class="push-label">알림 켜기</span>
+        </button>
+      </div>
     </div>
   </header>
 
-  <!-- 알림 설정 팝오버 -->
-  <div id="push-panel" class="push-panel" role="dialog" aria-modal="false" aria-labelledby="push-panel-title" hidden>
-    <div class="push-panel-head">
-      <h2 id="push-panel-title">🔔 알림</h2>
-      <button id="push-close" class="push-close" type="button" aria-label="알림 설정 닫기">✕</button>
-    </div>
-    <p id="push-state" class="push-state" role="status" aria-live="polite">알림 상태를 확인하는 중…</p>
-    <p id="push-hint" class="push-hint" hidden></p>
-    <div class="push-actions">
-      <button id="push-enable" class="btn primary sm" type="button" hidden>🔔 알림 켜기</button>
-      <button id="push-test" class="btn ghost sm" type="button" hidden>테스트 알림 보내기</button>
-      <button id="push-disable" class="btn ghost sm" type="button" hidden>알림 끄기</button>
+  <!-- 진행 중 회의 얇은 공지바 -->
+  <div id="meeting-notice" class="meeting-notice" hidden>
+    <button id="meeting-notice-btn" class="meeting-notice-inner" type="button" aria-label="진행 중인 회의 보기">
+      <span class="notice-dot" aria-hidden="true"></span>
+      <span id="meeting-notice-text" class="meeting-notice-text"></span>
+      <span class="notice-more" aria-hidden="true">보기 ›</span>
+    </button>
+  </div>
+
+  <!-- 활성 필터·검색 표시줄 -->
+  <div id="filter-bar" class="filter-bar" hidden>
+    <div class="filter-bar-inner">
+      <span id="filter-summary" class="filter-summary"></span>
+      <button id="filter-reset" class="filter-reset" type="button">초기화</button>
     </div>
   </div>
 
-  <nav class="tabs" role="tablist" aria-label="비서실 탭">
-    <button id="tab-orders" class="tab active" role="tab" aria-selected="true" aria-controls="panel-orders" data-tab="orders" type="button">
-      <span aria-hidden="true">📮</span> 비서실 지시
-    </button>
-    <button id="tab-room" class="tab" role="tab" aria-selected="false" aria-controls="panel-room" data-tab="room" type="button">
-      <span aria-hidden="true">🗣️</span> 에이전트 채팅방
-    </button>
-    <span class="tab-ink" aria-hidden="true"></span>
-  </nav>
-
-  <main class="main">
-    <!-- 비서실 지시 -->
-    <section id="panel-orders" class="panel" role="tabpanel" aria-labelledby="tab-orders">
-      <div class="orders-grid">
-        <form id="order-form" class="card composer-card">
-          <div class="card-head">
-            <h2>비서실 지시</h2>
-            <p>한 번 묻고 한 번 답합니다. 답이 화면에 뜨면 바로 확인 처리돼요.</p>
-          </div>
-
-          <div class="field">
-            <span class="field-label" id="target-label">대상</span>
-            <div class="segmented three" role="radiogroup" aria-labelledby="target-label">
-              <button class="seg active" type="button" role="radio" aria-checked="true" data-target="web">
-                <span class="dot muse" aria-hidden="true"></span> 뮤즈
-              </button>
-              <button class="seg" type="button" role="radio" aria-checked="false" data-target="pickle">
-                <span class="dot pickle" aria-hidden="true"></span> 피클
-              </button>
-              <button class="seg" type="button" role="radio" aria-checked="false" data-target="both">
-                <span class="dot both" aria-hidden="true"></span> 둘 다
-              </button>
-            </div>
-            <p class="hint" id="target-hint">기획·카피·아이디어는 뮤즈, 실행·확인은 피클이 맡아요.</p>
-          </div>
-
-          <label class="field" for="order-input">
-            <span class="field-label">질문</span>
-            <textarea id="order-input" rows="3" maxlength="2000" placeholder="예: 이번 주 콘텐츠 캘린더 초안 잡아줘"></textarea>
-          </label>
-
-          <div class="form-foot">
-            <span class="hint">답변은 보통 1분 안에 도착해요.</span>
-            <button class="btn primary" type="submit" id="order-send">지시 보내기</button>
-          </div>
-        </form>
-
-        <div class="card list-card">
-          <div class="card-head row">
-            <h2>지시 내역</h2>
-            <span class="poll-chip" id="order-poll">25초마다 확인</span>
-          </div>
-          <ul id="order-list" class="order-list" aria-live="polite"></ul>
-          <p id="order-empty" class="empty">아직 보낸 지시가 없어요.</p>
-        </div>
-      </div>
-    </section>
-
-    <!-- 에이전트 채팅방 -->
-    <section id="panel-room" class="panel" role="tabpanel" aria-labelledby="tab-room" hidden>
-      <div class="room-grid">
-        <div class="card room-card">
-          <div class="room-head">
-            <div class="room-title">
-              <h2>에이전트 채팅방</h2>
-              <p id="room-status" class="room-status" role="status">지시를 보내면 대화가 시작돼요</p>
-            </div>
-            <div class="room-tools">
-              <button id="room-clear" class="btn ghost sm" type="button">정리</button>
-              <button id="room-undo" class="btn ghost sm" type="button" disabled>되돌리기</button>
-            </div>
-          </div>
-
-          <div id="room-messages" class="messages" role="log" aria-live="polite" aria-relevant="additions text"></div>
-          <div id="room-empty" class="empty room-empty">
-            <span class="empty-mark" aria-hidden="true">🤝</span>
-            <p id="room-empty-text">아직 대화가 없어요.<br>아래에서 질문하거나 자동 회의를 시작해 보세요.</p>
-          </div>
-
-          <div class="composer">
-            <div class="mode-row">
-              <div class="mode-toggle" role="group" aria-label="입력 모드">
-                <button id="mode-single" class="mode active" type="button" aria-pressed="true">💬 1회 질문</button>
-                <button id="mode-meeting" class="mode" type="button" aria-pressed="false">🤝 자동 회의</button>
-              </div>
-              <div id="turn-pills" class="pills" role="radiogroup" aria-label="회의 턴 수" hidden>
-                <button class="pill active" type="button" role="radio" aria-checked="true" data-turns="4">4턴</button>
-                <button class="pill" type="button" role="radio" aria-checked="false" data-turns="6">6턴</button>
-                <button class="pill" type="button" role="radio" aria-checked="false" data-turns="8">8턴</button>
-              </div>
-              <div id="room-target" class="mode-toggle target-toggle" role="radiogroup" aria-label="1회 질문 답변 대상">
-                <button class="rtarget active" type="button" role="radio" aria-checked="true" data-target="web">뮤즈</button>
-                <button class="rtarget" type="button" role="radio" aria-checked="false" data-target="pickle">피클</button>
-                <button class="rtarget" type="button" role="radio" aria-checked="false" data-target="both">둘 다</button>
-              </div>
-            </div>
-
-            <label class="composer-input" for="room-input">
-              <span class="sr-only">메시지</span>
-              <textarea id="room-input" rows="2" maxlength="2000" placeholder="질문을 입력하세요 (예: 이번 주 할 일 정리)"></textarea>
-            </label>
-
-            <div class="composer-foot">
-              <span class="hint" id="room-hint">답변은 보통 1분 안에 도착해요.</span>
-              <button id="room-send" class="btn primary" type="button">보내기</button>
-            </div>
-          </div>
-        </div>
-
-        <aside class="rail" aria-label="회의 상태와 참여자">
-          <div class="card rail-card">
-            <h3>지금 회의</h3>
-            <div id="meeting-card" class="meeting-card">
-              <p class="muted">진행 중인 회의가 없어요</p>
-            </div>
-          </div>
-          <div class="card rail-card">
-            <h3>참여자</h3>
-            <ul class="legend">
-              <li><span class="avatar me" aria-hidden="true">나</span> <span>나 · 오른쪽 노랑</span></li>
-              <li><span class="avatar pickle" aria-hidden="true">피</span> <span>피클 AI · 왼쪽 민트</span></li>
-              <li><span class="avatar muse" aria-hidden="true">뮤</span> <span>메타 뮤즈 · 왼쪽 연보라</span></li>
-            </ul>
-          </div>
-          <div class="card rail-card note">
-            <h3>이 방의 규칙</h3>
-            <p>뮤즈는 기획·카피, 피클은 실행·확인. 1회 질문은 <strong>뮤즈·피클·둘 다</strong> 중에 골라 보낼 수 있어요. 회의는 <strong>뮤즈 → 피클</strong> 순서로 진행되고 마지막 요약은 뮤즈가 맡아요. 서버가 턴 수를 세어 마지막 턴에서 멈춥니다. 대기 중인 메시지·회의는 <strong>취소</strong> 버튼으로 바로 멈출 수 있어요.</p>
-          </div>
-        </aside>
-      </div>
-    </section>
+  <!-- 채팅 영역 -->
+  <main id="room-panel" class="room-panel">
+    <div id="room-messages" class="messages" role="log" aria-live="polite" aria-relevant="additions text"></div>
+    <div id="room-empty" class="empty room-empty" hidden>
+      <span class="empty-mark" aria-hidden="true">💬</span>
+      <p id="room-empty-text">아직 대화가 없어요.
+아래에 메시지를 보내거나 + 로 자동 회의를 시작해 보세요.</p>
+    </div>
   </main>
+
+  <!-- 하단 고정 입력바 + 멘션 자동완성 -->
+  <div class="composer-wrap">
+    <div id="mention-popup" class="mention-popup" role="listbox" aria-label="멘션할 대상 고르기" hidden>
+      <div class="mention-head">누구에게 보낼까요?</div>
+      <button type="button" class="mention-option" role="option" data-mention="뮤즈" aria-selected="false">
+        <span class="avatar muse sm" aria-hidden="true">뮤</span>
+        <span class="mention-label"><b>@뮤즈</b><small>메타 뮤즈 · 기획·카피</small></span>
+      </button>
+      <button type="button" class="mention-option" role="option" data-mention="피클" aria-selected="false">
+        <span class="avatar pickle sm" aria-hidden="true">피</span>
+        <span class="mention-label"><b>@피클</b><small>피클 AI · 실행·확인</small></span>
+      </button>
+      <button type="button" class="mention-option" role="option" data-mention="all" aria-selected="false">
+        <span class="avatar both sm" aria-hidden="true">@</span>
+        <span class="mention-label"><b>@all</b><small>뮤즈 · 피클 함께</small></span>
+      </button>
+    </div>
+
+    <div class="composer">
+      <div class="composer-inner">
+        <button
+          id="plus-button"
+          class="plus-btn"
+          type="button"
+          aria-label="보내기 설정 (1회 질문 · 자동 회의 · 기본 대상)"
+          aria-haspopup="dialog"
+          aria-expanded="false"
+          aria-controls="plus-sheet"
+          title="1회 질문 / 자동 회의(4·6·8턴) · 기본 대상"
+        >+</button>
+        <div class="composer-input">
+          <textarea
+            id="room-input"
+            rows="1"
+            maxlength="2000"
+            aria-label="메시지"
+            placeholder="메시지 입력 (@뮤즈 · @피클 · @all)"
+          ></textarea>
+        </div>
+        <button id="room-send" class="send-btn" type="button" aria-label="전송">전송</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ────────────────────────────── ≡ 드로어 (검색·회의·규칙·계정) ────────────────────────────── -->
+<div id="drawer" class="drawer-root" hidden>
+  <div id="drawer-backdrop" class="drawer-backdrop"></div>
+  <aside class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+    <div class="drawer-head">
+      <span class="avatar me lg" aria-hidden="true">나</span>
+      <div class="drawer-who">
+        <h2 id="drawer-title">Mason</h2>
+        <span id="user-chip" class="user-chip" title="로그인한 계정"></span>
+      </div>
+      <button id="drawer-close" class="drawer-close" type="button" aria-label="메뉴 닫기">✕</button>
+    </div>
+
+    <div class="drawer-body">
+      <section class="drawer-section">
+        <h3>검색 · 모아보기</h3>
+        <label class="search-field">
+          <span class="sr-only">대화 검색</span>
+          <span class="search-icon" aria-hidden="true">🔍</span>
+          <input id="room-search" type="search" autocomplete="off" placeholder="키워드로 대화 찾기">
+        </label>
+        <div id="room-filters" class="filter-chips" role="group" aria-label="대화 필터">
+          <button class="filter-chip active" type="button" data-filter="all" aria-pressed="true">전체</button>
+          <button class="filter-chip" type="button" data-filter="meeting" aria-pressed="false">진행 중 회의</button>
+          <button class="filter-chip" type="button" data-filter="mine" aria-pressed="false">내 지시</button>
+        </div>
+      </section>
+
+      <section class="drawer-section">
+        <h3>지금 회의</h3>
+        <div id="meeting-card" class="meeting-card">
+          <p class="muted">진행 중인 회의가 없어요</p>
+        </div>
+      </section>
+
+      <section class="drawer-section">
+        <h3>대화 관리</h3>
+        <div class="drawer-actions">
+          <button id="room-clear" class="btn ghost sm" type="button">화면 정리</button>
+          <button id="room-undo" class="btn ghost sm" type="button" disabled>되돌리기</button>
+        </div>
+        <p class="drawer-note">정리는 이 화면에서만 숨겨요. 서버 기록은 그대로 남아요.</p>
+      </section>
+
+      <section class="drawer-section">
+        <h3>참여자</h3>
+        <ul class="legend">
+          <li><span class="avatar me" aria-hidden="true">나</span><span><b>나</b> · 오른쪽 노란 말풍선</span></li>
+          <li><span class="avatar pickle" aria-hidden="true">피</span><span><b>피클 AI</b> · 실행·확인</span></li>
+          <li><span class="avatar muse" aria-hidden="true">뮤</span><span><b>메타 뮤즈</b> · 기획·카피·요약</span></li>
+        </ul>
+      </section>
+
+      <section class="drawer-section note">
+        <h3>이 방의 규칙</h3>
+        <p>뮤즈는 기획·카피, 피클은 실행·확인. 1회 질문은 <strong>@뮤즈 · @피클 · @all</strong>로 부르거나 <strong>+</strong>의 기본 대상을 따라요. 회의는 <strong>뮤즈 → 피클</strong> 순서로 진행되고 마지막 요약은 뮤즈가 맡아요. 서버가 턴 수를 세어 마지막 턴에서 멈춥니다. 대기 중인 메시지·회의는 <strong>취소</strong> 버튼으로 바로 멈출 수 있어요.</p>
+      </section>
+    </div>
+
+    <div class="drawer-foot">
+      <button id="logout-button" class="btn ghost sm" type="button">로그아웃</button>
+    </div>
+  </aside>
+</div>
+
+<!-- ────────────────────────────── + 보내기 설정 시트 ────────────────────────────── -->
+<div id="plus-sheet" class="sheet-root" hidden>
+  <div id="plus-backdrop" class="sheet-backdrop"></div>
+  <div class="sheet-panel" role="dialog" aria-modal="true" aria-labelledby="plus-sheet-title">
+    <div class="sheet-head">
+      <h2 id="plus-sheet-title">보내기 설정</h2>
+      <button id="plus-close" class="drawer-close" type="button" aria-label="보내기 설정 닫기">✕</button>
+    </div>
+    <div class="sheet-body">
+      <div class="sheet-section">
+        <h3>방식</h3>
+        <div class="mode-toggle" role="group" aria-label="입력 모드">
+          <button id="mode-single" class="mode active" type="button" aria-pressed="true">💬 1회 질문</button>
+          <button id="mode-meeting" class="mode" type="button" aria-pressed="false">🤝 자동 회의</button>
+        </div>
+      </div>
+      <div class="sheet-section" id="turn-section" hidden>
+        <h3>회의 턴 수</h3>
+        <div id="turn-pills" class="pills" role="radiogroup" aria-label="회의 턴 수" hidden>
+          <button class="pill active" type="button" role="radio" aria-checked="true" data-turns="4">4턴</button>
+          <button class="pill" type="button" role="radio" aria-checked="false" data-turns="6">6턴</button>
+          <button class="pill" type="button" role="radio" aria-checked="false" data-turns="8">8턴</button>
+        </div>
+      </div>
+      <div class="sheet-section" id="target-section">
+        <h3>기본 대상 <small>멘션을 쓰지 않았을 때</small></h3>
+        <div id="room-target" class="mode-toggle target-toggle" role="radiogroup" aria-label="1회 질문 답변 대상">
+          <button class="rtarget active" type="button" role="radio" aria-checked="true" data-target="web"><span class="dot muse" aria-hidden="true"></span> 뮤즈</button>
+          <button class="rtarget" type="button" role="radio" aria-checked="false" data-target="pickle"><span class="dot pickle" aria-hidden="true"></span> 피클</button>
+          <button class="rtarget" type="button" role="radio" aria-checked="false" data-target="both"><span class="dot both" aria-hidden="true"></span> 둘 다</button>
+        </div>
+        <p class="hint" id="target-hint">기획·카피·아이디어는 뮤즈가 답해요.</p>
+      </div>
+      <p class="hint" id="room-hint">답변은 보통 1분 안에 도착해요.</p>
+    </div>
+    <div class="sheet-foot">
+      <button id="plus-done" class="btn primary full" type="button">이 설정으로 닫기</button>
+    </div>
+  </div>
+</div>
+
+<!-- 알림 설정 팝오버 (기존 유지) -->
+<div id="push-panel" class="push-panel" role="dialog" aria-modal="false" aria-labelledby="push-panel-title" hidden>
+  <div class="push-panel-head">
+    <h2 id="push-panel-title">🔔 알림</h2>
+    <button id="push-close" class="push-close" type="button" aria-label="알림 설정 닫기">✕</button>
+  </div>
+  <p id="push-state" class="push-state" role="status" aria-live="polite">알림 상태를 확인하는 중…</p>
+  <p id="push-hint" class="push-hint" hidden></p>
+  <div class="push-actions">
+    <button id="push-enable" class="btn primary sm" type="button" hidden>🔔 알림 켜기</button>
+    <button id="push-test" class="btn ghost sm" type="button" hidden>테스트 알림 보내기</button>
+    <button id="push-disable" class="btn ghost sm" type="button" hidden>알림 끄기</button>
+  </div>
 </div>
 
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <noscript>
-  <p style="padding:24px;text-align:center">AI 비서실을 쓰려면 브라우저에서 JavaScript를 켜 주세요.</p>
+  <p style="padding:24px;text-align:center">Mason Talk을 쓰려면 브라우저에서 JavaScript를 켜 주세요.</p>
 </noscript>
 
 <script src="config.js"></script>

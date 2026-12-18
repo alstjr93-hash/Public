@@ -1,7 +1,7 @@
 {
-  "name": "AI 비서실 · 피클 × 메타 뮤즈",
-  "short_name": "AI 비서실",
-  "description": "피클 AI · 메타 뮤즈가 한 방에서 말하는 AI 비서실.",
+  "name": "Mason Talk · 피클 × 메타 뮤즈",
+  "short_name": "Mason Talk",
+  "description": "피클 AI · 메타 뮤즈가 한 방에서 말하는 카톡형 AI 대화방, Mason Talk.",
   "lang": "ko",
   "dir": "ltr",
   "start_url": "./",
@@ -9,7 +9,7 @@
   "display": "standalone",
   "display_override": ["standalone", "minimal-ui"],
   "orientation": "portrait",
-  "background_color": "#17181A",
+  "background_color": "#000000",
   "theme_color": "#FEE500",
   "categories": ["productivity", "business"],
   "icons": [
