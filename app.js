@@ -3,6 +3,7 @@
    - 카톡 단톡방 1화면: 100dvh 채팅방 + 상단 ≡ 드로어(검색·회의·규칙·계정) + 하단 입력바(+ 시트)
    - Google 로그인 게이트(GIS) · 세션 토큰은 localStorage에 영구 보관(창을 닫아도 유지)
    - @뮤즈 · @피클 · @all 멘션 자동완성·자동 라우팅, **굵게**·자동 링크·긴 글 접기
+   - 카톡식 읽음 '1'(picked_at 없음) · 답장 중… 타이핑 말풍선(picked_at 있음) · 줄글 자동 문단 포매터
    - 전송 직후 60초간 4초 빠른 확인 → 평상시 28초 동기화(백그라운드 탭에서는 쉼)
    - 대화 기록은 /api/agent-chat/feed (모든 대화), 답변 확인은 ack, 대기 취소는 cancel
    ========================================================================== */
@@ -31,12 +32,12 @@
   const LONG_TEXT_LINES = 10;
 
   const SPEAKERS = {
-    pickle: { key: 'pickle', label: '피클 AI', short: '피' },
-    web: { key: 'muse', label: '메타 뮤즈', short: '뮤' },
-    'agent-room': { key: 'muse', label: '메타 뮤즈', short: '뮤' },
+    pickle: { key: 'pickle', label: '피클 AI', short: '피', typingLabel: '피클' },
+    web: { key: 'muse', label: '메타 뮤즈', short: '뮤', typingLabel: '뮤즈' },
+    'agent-room': { key: 'muse', label: '메타 뮤즈', short: '뮤', typingLabel: '뮤즈' },
     // 제미나이는 2026-12-14 제외됐다. 브라우저에 남은 옛 기록(localStorage)을
     // 엉뚱한 발언자로 바꾸지 않도록 표시용 이름만 남겨 둔다(새 항목은 생기지 않는다).
-    gemini: { key: 'gemini', label: '제미나이', short: '제' },
+    gemini: { key: 'gemini', label: '제미나이', short: '제', typingLabel: '제미나이' },
   };
 
   const TARGET_HINTS = {
@@ -158,11 +159,141 @@
     return { url, trail };
   }
 
+  // ── 줄글 가독성 포매터 (순수 함수) ────────────────────────────────────
+  // AI가 줄바꿈 없이 보낸 긴 줄글도 항목·문장 단위로 끊어 읽기 쉽게 만든다.
+  // 모든 처리는 문자열만 다루고, 화면에는 textContent/createElement로만 넣는다(XSS 없음).
+  const LONG_PARAGRAPH_CHARS = 110; // 줄바꿈 없는 문단이 이 길이 이상이면 2문장마다 나눈다
+  const SENTENCE_BREAK_RE = /(?:다|요|니다|세요|죠)\.\s+|까\?\s+/g;
+  const URL_SPAN_RE = /https?:\/\/[^\s<>"']+/g;
+  const CIRCLED_RE = /[\u2460-\u2473\u2776-\u277F]/; // ①~⑳ · ❶~❿
+
+  function urlSpans(text) {
+    const spans = [];
+    const re = new RegExp(URL_SPAN_RE.source, 'g');
+    let match;
+    while ((match = re.exec(text))) spans.push([match.index, match.index + match[0].length]);
+    return spans;
+  }
+
+  // URL 구간은 건드리지 않고 나머지 글자만 변환한다(URL 안에 줄바꿈이 들어가 깨지지 않게).
+  function mapOutsideUrls(text, transform) {
+    const spans = urlSpans(text);
+    let out = '';
+    let cursor = 0;
+    for (const [start, end] of spans) {
+      if (start > cursor) out += transform(text.slice(cursor, start), out.length ? out[out.length - 1] : '\n');
+      out += text.slice(start, end);
+      cursor = end;
+    }
+    if (cursor < text.length) out += transform(text.slice(cursor), out.length ? out[out.length - 1] : '\n');
+    return out;
+  }
+
+  // ① ② ③ · 1. 2. 3. · - · • · ↳ 같은 항목 구분 앞에 줄바꿈을 넣어 목록처럼 떨어지게 한다.
+  function breakListMarkers(text) {
+    return mapOutsideUrls(text, (part, previousChar) => {
+      let out = '';
+      let i = 0;
+      const endsLine = () => (out.length ? out[out.length - 1] === '\n' : previousChar === '\n');
+      const prevNonSpaceOf = (index) => {
+        let j = index - 1;
+        while (j >= 0 && (part[j] === ' ' || part[j] === '\t')) j -= 1;
+        return j >= 0 ? { char: part[j], index: j } : { char: previousChar, index: -1 };
+      };
+      // 지금 줄이 이미 목록 항목으로 시작하면(예: "- 예산 확인 - 일정 확인") 뒤에 이은 '- '도 항목으로 본다.
+      const lineStartsWithListMarker = () => {
+        const lineText = out.slice(out.lastIndexOf('\n') + 1).trimStart();
+        return /^(-|•|↳)[ \t]/.test(lineText) || CIRCLED_RE.test(lineText[0] || '') || /^\d{1,2}\.\s/.test(lineText);
+      };
+      while (i < part.length) {
+        const ch = part[i];
+        let markerLength = 0;
+        if (CIRCLED_RE.test(ch) || ch === '•' || ch === '↳') {
+          markerLength = 1;
+        } else if (ch === '-' && part[i + 1] === ' ') {
+          // 문장이 끝난 뒤에 이어붙인 " - 항목" 또는 이미 목록인 줄의 "- 항목"만 끊는다("A - B" 본문은 그대로).
+          if (/[.!?:]/.test(prevNonSpaceOf(i).char) || lineStartsWithListMarker()) markerLength = 1;
+        } else if (ch >= '0' && ch <= '9') {
+          const m = /^(\d{1,2})\.\s+/.exec(part.slice(i));
+          if (m) {
+            const before = i > 0 ? part[i - 1] : previousChar;
+            const prev = prevNonSpaceOf(i);
+            const prevIsDateDot = prev.char === '.' && prev.index > 0 && /\d/.test(part[prev.index - 1]);
+            const boundary = before === '\n' || /[\s.!?:;)\]}\u2026]/.test(before);
+            // 소수(1.2)·날짜(2026. 12.)·수치 뒤가 아니라 문장·줄 경계의 번호 목록만 끊는다.
+            if (boundary && !prevIsDateDot && !/[\d.]/.test(before)) markerLength = m[0].length;
+          }
+        }
+        if (markerLength) {
+          if (!endsLine()) {
+            out = out.replace(/[ \t]+$/, '');
+            out += '\n';
+          }
+          out += part.slice(i, i + markerLength);
+          i += markerLength;
+          continue;
+        }
+        out += ch;
+        i += 1;
+      }
+      return out;
+    });
+  }
+
+  // 줄바꿈 없는 110자 이상 통짜 줄 → 한국어 문장 종결(다. 요. 니다. 세요. 죠. 까?)마다
+  // 2문장씩 묶어 문단(\n\n)으로 나눈다. URL 내부·소수점은 절대 자르지 않는다.
+  function breakLongParagraphs(text) {
+    return text
+      .split(/\n{2,}/)
+      .map((block) =>
+        block
+          .split('\n')
+          .map((para) => {
+            if (para.length < LONG_PARAGRAPH_CHARS || para.trim().length < LONG_PARAGRAPH_CHARS) return para;
+            const spans = urlSpans(para);
+            const cuts = [];
+            const re = new RegExp(SENTENCE_BREAK_RE.source, 'g');
+            let match;
+            while ((match = re.exec(para))) {
+              const start = match.index;
+              const end = match.index + match[0].length;
+              if (spans.some(([s, e]) => start < e && end > s)) continue;
+              cuts.push({ start, end });
+            }
+            if (cuts.length < 2) return para;
+            let out = '';
+            let cursor = 0;
+            let count = 0;
+            for (const cut of cuts) {
+              count += 1;
+              if (count % 2 === 0) {
+                out += para.slice(cursor, cut.start) + para.slice(cut.start, cut.end).trimEnd() + '\n\n';
+                cursor = cut.end;
+              }
+            }
+            out += para.slice(cursor);
+            return out.replace(/\n{3,}/g, '\n\n').trim();
+          })
+          .join('\n'),
+      )
+      .join('\n\n');
+  }
+
+  // 원문 → 줄바꿈/문단이 정리된 글. 빈 줄(\n\n)은 문단, 한 줄(\n)은 줄바꿈.
+  function prettifyText(rawText) {
+    let text = String(rawText == null ? '' : rawText).replace(/\r\n?/g, '\n').trim();
+    if (!text) return '';
+    text = text.replace(/\n{3,}/g, '\n\n');
+    text = breakListMarkers(text);
+    text = breakLongParagraphs(text);
+    return text.replace(/\n{3,}/g, '\n\n').trim();
+  }
+
   // 안전한 DOM 조립(textContent/createElement만 사용, innerHTML 없음):
   //  **굵게** → <strong>, https://... → <a target="_blank" rel="noopener noreferrer">
   const RICH_RE = /\*\*([^*\n]+?)\*\*|https?:\/\/[^\s<>"']+/g;
 
-  function appendRichText(container, rawText) {
+  function appendInlineRich(container, rawText) {
     const value = String(rawText == null ? '' : rawText);
     let last = 0;
     let match;
@@ -191,6 +322,18 @@
       last = match.index + match[0].length;
     }
     if (last < value.length) container.append(document.createTextNode(value.slice(last)));
+  }
+
+  // 문단(<p>)은 여백으로, 한 줄(\n)은 줄바꿈으로 분리해 조립한다.
+  function appendRichText(container, rawText) {
+    const formatted = prettifyText(rawText);
+    if (!formatted) return;
+    for (const paragraph of formatted.split(/\n{2,}/)) {
+      const p = document.createElement('p');
+      p.className = 'bubble-p';
+      appendInlineRich(p, paragraph);
+      container.append(p);
+    }
   }
 
   function stripMeetingHeader(message) {
@@ -956,6 +1099,8 @@
     el.roomMessages.hidden = empty;
     updateEmptyText();
     updateFilterBar(items.length);
+    // 아직 상대가 읽지 않은(picked_at 없음) 내 말풍선 옆 카톡 '1'.
+    const unreadFor = (entry) => (entry.status === 'pending' && !entry.picked_at ? 1 : 0);
 
     let lastDay = '';
     let lastBubbleKey = null;
@@ -992,6 +1137,15 @@
       const prev = items[index - 1];
       const isShared = shared.has(item.id);
       const continuation = Boolean(isShared && prev && shared.has(prev.id) && sameQuestion(prev, item));
+      // 둘 다에게 보낸 질문은 두 항목 중 아직 안 읽은 수(2 → 1 → 0)를 질문 말풍선 하나에 표시한다.
+      let sharedUnread = 0;
+      if (isShared && !continuation) {
+        sharedUnread = items.reduce((total, other) => {
+          if (!shared.has(other.id)) return total;
+          if (other.id !== item.id && !sameQuestion(other, item)) return total;
+          return total + unreadFor(other);
+        }, 0);
+      }
       if (!continuation) {
         // item.author가 있으면 그 AI가 직접 올린 글(예: 메타 뮤즈가 from-muse로 보낸 발제)이다.
         // 사용자가 쓴 글이 아니므로 '나'가 아니라 그 발신자 이름·아바타로 그린다(server: v1.9.0).
@@ -1022,6 +1176,7 @@
               meetingChip,
               canceled: item.status === 'canceled' && !isShared,
               cancelable: !isShared && item.status === 'pending',
+              unread: isShared ? sharedUnread : unreadFor(item),
             }),
           );
           lastBubbleKey = 'me';
@@ -1046,6 +1201,16 @@
         lastBubbleKey = key;
       }
     }
+
+    // 상대가 읽어간(picked_at) 대기 항목 → 채팅방 맨 아래에 '답장 중…' 타이핑 말풍선.
+    const typingSpeakers = [];
+    for (const item of items) {
+      if (item.status !== 'pending' || !item.picked_at) continue;
+      const speaker = speakerOf(item.source);
+      if (typingSpeakers.some((entry) => entry.key === speaker.key)) continue;
+      typingSpeakers.push(speaker);
+    }
+    for (const speaker of typingSpeakers) el.roomMessages.append(typingBubble(speaker));
 
     updateRoomStatus();
     updateMeetingCard();
@@ -1096,6 +1261,15 @@
     const meta = h('div', { class: 'msg-side' });
     if (opts.meetingChip) meta.append(h('span', { class: 'turn-chip' }, opts.meetingChip));
     if (opts.canceled) meta.append(h('span', { class: 'turn-chip canceled' }, '🚫 취소됨'));
+    if (opts.unread > 0) {
+      meta.append(
+        h(
+          'span',
+          { class: 'msg-unread', title: '아직 읽지 않았어요', 'aria-label': `안 읽음 ${opts.unread}` },
+          String(opts.unread),
+        ),
+      );
+    }
     const timeText = fmtTime(opts.timeIso);
     if (timeText) meta.append(h('time', { class: 'msg-time', datetime: opts.timeIso }, timeText));
     if (opts.cancelable) meta.append(cancelButton(item));
@@ -1113,6 +1287,27 @@
     return msg;
   }
 
+  // 상대가 질문을 읽고 답장을 쓰는 중: 왼쪽 아바타 + "뮤즈님/피클님 답장 중…" + 점 3개 말풍선
+  function typingBubble(speaker) {
+    const keyClass = speaker.key || 'ai';
+    const dots = h('span', { class: 'typing-dots', 'aria-hidden': 'true' }, h('i'), h('i'), h('i'));
+    return h(
+      'div',
+      { class: `msg ai ${keyClass} typing-row`, dataset: { typing: keyClass }, role: 'status', 'aria-live': 'polite' },
+      h('span', { class: `avatar ${keyClass}`, 'aria-hidden': 'true' }, speaker.short || 'AI'),
+      h(
+        'div',
+        { class: 'msg-body' },
+        h('div', { class: 'msg-name typing-label' }, `${speaker.typingLabel || speaker.label}님이 답장 중…`),
+        h(
+          'div',
+          { class: 'msg-row' },
+          h('div', { class: 'msg-col' }, h('div', { class: 'bubble typing-bubble' }, dots)),
+        ),
+      ),
+    );
+  }
+
   function relayBadge(item) {
     const speaker = speakerOf(item.source);
     const canceled = item.status === 'canceled';
@@ -1120,7 +1315,9 @@
     const label = canceled
       ? `🚫 회의 ${item.turn_index}/${item.max_turns} · 취소됨`
       : pending
-        ? `🤝 회의 ${item.turn_index}/${item.max_turns} · ${speaker.label}에게 전달 중`
+        ? `🤝 회의 ${item.turn_index}/${item.max_turns} · ${
+            item.picked_at ? `${speaker.label} 답장 중` : `${speaker.label}에게 전달 중`
+          }`
         : `🤝 회의 ${item.turn_index}/${item.max_turns} · ${speaker.label} 답변 도착`;
     const badge = h(
       'div',
@@ -1134,7 +1331,11 @@
   function targetPendingRow(item) {
     const speaker = speakerOf(item.source);
     const canceled = item.status === 'canceled';
-    const label = canceled ? `🚫 ${speaker.label} · 보내지 않았어요` : `⏳ ${speaker.label} 답변 대기`;
+    const label = canceled
+      ? `🚫 ${speaker.label} · 보내지 않았어요`
+      : item.picked_at
+        ? `✍️ ${speaker.label} 답장 중…`
+        : `⏳ ${speaker.label} 답변 대기`;
     const badge = h('div', { class: `target-badge ${speaker.key}${canceled ? ' canceled' : ''}` }, label);
     if (canceled) return h('div', { class: 'target-row' }, badge);
     return h('div', { class: 'target-row' }, badge, cancelButton(item));
@@ -1143,9 +1344,18 @@
   function updateRoomStatus() {
     const pending = state.feed.filter((item) => item.status === 'pending');
     if (pending.length) {
-      const labels = [...new Set(pending.map((item) => speakerOf(item.source).label))];
-      const extra = pending.length > 1 ? ` 외 ${pending.length - 1}건` : '';
-      el.roomStatus.textContent = `다음 답변을 기다려요 · ${labels.join(', ')}${extra}`;
+      const typing = pending.filter((item) => item.picked_at);
+      const waiting = pending.filter((item) => !item.picked_at);
+      const parts = [];
+      if (typing.length) {
+        const names = [...new Set(typing.map((item) => `${speakerOf(item.source).typingLabel}님`))];
+        parts.push(`${names.join(', ')} 답장 중…`);
+      }
+      if (waiting.length) {
+        const names = [...new Set(waiting.map((item) => speakerOf(item.source).label))];
+        parts.push(`${names.join(', ')} 답변 대기`);
+      }
+      el.roomStatus.textContent = parts.join(' · ');
       el.roomStatus.className = 'room-status waiting';
     } else if (state.feed.some((item) => item.status === 'done')) {
       el.roomStatus.textContent = '모든 답변이 도착했어요';
@@ -1175,7 +1385,8 @@
     const speaker = speakerOf(pending.source);
     const maxTurns = pending.max_turns || (group[0] && group[0].max_turns) || pending.turn_index || 1;
     el.meetingNoticeText.textContent =
-      `회의 ${pending.turn_index}/${maxTurns}턴 · ${speaker.label} 답변 대기` + (topic ? ` — ${topic}` : '');
+      `회의 ${pending.turn_index}/${maxTurns}턴 · ${speaker.label} ${pending.picked_at ? '답장 중' : '답변 대기'}` +
+      (topic ? ` — ${topic}` : '');
     el.meetingNotice.hidden = false;
   }
 
@@ -1209,7 +1420,7 @@
     }
 
     const stateText = pending
-      ? `${currentTurn}/${totalTurns}턴 · ${speakerOf(pending.source).label} 답변 대기`
+      ? `${currentTurn}/${totalTurns}턴 · ${speakerOf(pending.source).label} ${pending.picked_at ? '답장 중' : '답변 대기'}`
       : canceled
         ? `${currentTurn}/${totalTurns}턴 · 취소되어 중단됨`
         : `${currentTurn}/${totalTurns}턴 · 회의 종료`;
@@ -2017,6 +2228,9 @@
       mentionMatches,
       isLongText,
       splitTrailingUrl,
+      prettifyText,
+      breakListMarkers,
+      breakLongParagraphs,
       appendRichText,
       stripMeetingHeader,
       sameQuestion,
